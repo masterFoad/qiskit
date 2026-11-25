@@ -14,7 +14,6 @@
 
 import copy
 from itertools import product
-from pathlib import Path
 from unittest.mock import patch
 
 import numpy as np
@@ -32,7 +31,7 @@ from qiskit.transpiler import CouplingMap, PassManager, Target
 from qiskit.transpiler import generate_preset_pass_manager as preset
 from qiskit.transpiler.passes import CheckGateDirection, ConsolidateBlocks, UnitarySynthesis
 from qiskit.transpiler.passes import CheckMap, Optimize1qGatesDecomposition as Optimize1q
-from qiskit.transpiler.preset_passmanagers import _block_pairs as bp
+from qiskit.transpiler.preset_passmanagers import _block_pairs as bp, common
 from qiskit.transpiler.preset_passmanagers._block_pairs import _ResynthesizeBlockPairs as BlockPairs
 from qiskit.transpiler.preset_passmanagers.plugin import PassManagerStagePluginManager
 from test import QiskitTestCase
@@ -127,6 +126,37 @@ def entangler(angles, weak=False):
     return Operator(qc).data
 
 
+# Captured matrices from https://github.com/Qiskit/qiskit/issues/17443, in complex128 bits.
+CAPTURED_MATRICES = (
+    np.frombuffer(
+        bytes.fromhex(
+            "040000000000e03f010000000000e03f010000000000e0bf040000000000e03f"
+            "0000000000000000000000000000000000000000000000000000000000000000"
+            "0000000000000000000000000000000000000000000000000000000000000000"
+            "040000000000e03f010000000000e03f010000000000e0bf040000000000e03f"
+            "0000000000000000000000000000000000000000000000000000000000000000"
+            "010000000000e0bf040000000000e03f040000000000e03f010000000000e03f"
+            "010000000000e03f040000000000e0bf040000000000e0bf010000000000e0bf"
+            "0000000000000000000000000000000000000000000000000000000000000000"
+        ),
+        dtype="<c16",
+    ).reshape(4, 4),
+    np.frombuffer(
+        bytes.fromhex(
+            "040000000000d0bb010000000000d0bb010000000000d0bb040000000000d03b"
+            "040000000000e03f010000000000e03f010000000000e0bf040000000000e03f"
+            "040000000000e0bf010000000000e0bf010000000000e03f040000000000e0bf"
+            "040000000000d0bb010000000000d0bb010000000000d0bb040000000000d03b"
+            "010000000000e0bf040000000000e03f040000000000e03f010000000000e03f"
+            "010000000000d0bb040000000000d03b040000000000d0bb010000000000d0bb"
+            "010000000000d03b040000000000d0bb040000000000d03b010000000000d03b"
+            "010000000000e0bf040000000000e03f040000000000e03f010000000000e03f"
+        ),
+        dtype="<c16",
+    ).reshape(4, 4),
+)
+
+
 @ddt
 class TestResynthesizeBlockPairs(QiskitTestCase):
     def setUp(self):
@@ -164,8 +194,7 @@ class TestResynthesizeBlockPairs(QiskitTestCase):
     def test_captured_matrices(self):
         outputs = []
         # Issue 17443 captures, equal up to -iYY: num_basis_gates gives 2 and 0, both need 2 CX.
-        for name in ("unperturbed", "perturbed"):
-            matrix = np.load(Path(__file__).parent / "data/block_pairs" / f"{name}.npy")
+        for name, matrix in zip(("unperturbed", "perturbed"), CAPTURED_MATRICES):
             key = matrix.tobytes()
             self.assertEqual((self.pass_._cost(key, matrix), bp._bound(matrix)), (2, 2))
             self.assertTrue(self.pass_._certified(key, matrix))
@@ -245,6 +274,41 @@ class TestResynthesizeBlockPairs(QiskitTestCase):
         self.assertEqual(bp._bound(matrix), case[3])
         if self.pass_._certified(matrix.tobytes(), matrix):
             self.assertLessEqual(case[3], self.pass_._cost(matrix.tobytes(), matrix))
+
+    def test_natural_inexact_synthesis(self):
+        qc = QuantumCircuit(2)
+        qc.rzz(1e-7, 0, 1)
+        matrix = Operator(qc).data
+        key = matrix.tobytes()
+        self.assertEqual(self.pass_._cost(key, matrix), 0)
+        self.assertFalse(self.pass_._certified(key, matrix))
+
+    def test_control_flow_boundary(self):
+        qc = build((SWAP,), 3)
+        with qc.if_test((qc.clbits[0], 1)) as otherwise:
+            qc.x(0)
+        with otherwise:
+            qc.z(0)
+        qc.cx(0, 2)
+        qc.cx(0, 1)
+        self.assertEqual(self.pass_(qc), qc)
+        twin = build(PAIR, 3)
+        out = self.pass_(twin)
+        self.assertLess(cx_count(out), cx_count(twin))
+        self.assertEqual(Operator(out), Operator(twin))
+
+    def test_parameter_boundary(self):
+        theta = Parameter("theta")
+        qc = build((SWAP, ("rz", (0,), theta), C02, C01), 3)
+        out = self.pass_(qc)
+        self.assertEqual(out, qc)
+        self.assertEqual(out.parameters, {theta})
+        self.assertEqual(
+            Operator(out.assign_parameters({theta: 0.2})),
+            Operator(qc.assign_parameters({theta: 0.2})),
+        )
+        twin = build(PAIR, 3)
+        self.assertLess(cx_count(self.pass_(twin)), cx_count(twin))
 
     def test_bound_skips_synthesis(self):
         qc = QuantumCircuit(3)
@@ -378,7 +442,7 @@ class TestResynthesizeBlockPairs(QiskitTestCase):
         {"basis_gates": ["u", "cz", "rzz"]},
         {"unitary_synthesis_method": "sk"},
         {"translation_method": "external"},
-        {"basis_gates": ["cx", "h", "t"]},
+        {"basis_gates": ["sx", "x", "cx"]},
         *[{"approximation_degree": degree} for degree in (0.0, 0.9)],
         {"optimization_level": 2, "approximation_degree": 0.9},
         {"target": DISCRETE},
@@ -390,10 +454,18 @@ class TestResynthesizeBlockPairs(QiskitTestCase):
     )
     def test_disabled(self, config):
         basis = None if "target" in config else ["u", "cx"]
-        with patch.object(
-            PassManagerStagePluginManager, "get_passmanager_stage", return_value=PassManager()
+        with (
+            patch.object(
+                PassManagerStagePluginManager, "get_passmanager_stage", return_value=PassManager()
+            ),
+            patch.object(
+                common,
+                "_generate_block_pair_post_optimization",
+                wraps=common._generate_block_pair_post_optimization,
+            ) as gate,
         ):
             manager = preset(**{"optimization_level": 3, "basis_gates": basis, **config})
+        self.assertEqual(gate.call_count, int(config.get("optimization_level", 3) >= 2))
         self.assertIsNone(manager.post_optimization)
 
     @data(4, 5, 6)

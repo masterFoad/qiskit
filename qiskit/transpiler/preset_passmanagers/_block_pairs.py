@@ -351,6 +351,7 @@ class _ResynthesizeBlockPairs(TransformationPass):
 
     def _certified(self, key, matrix) -> bool:
         """Whether the synthesis counted by :meth:`_cost` reproduces ``matrix``."""
+        # The decomposer call can approximate weak entanglers even at basis fidelity 1.
         if key not in self._certified_of:
             self._cost(key, matrix)
             synthesis = self._cost_of[key][1]
