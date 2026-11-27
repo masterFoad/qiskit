@@ -13,13 +13,14 @@
 """Tests of block-pair resynthesis."""
 
 import copy
+import io
 from itertools import product
 from unittest.mock import patch
 
 import numpy as np
 from ddt import data, ddt, unpack
 
-from qiskit import QuantumCircuit
+from qiskit import QuantumCircuit, qpy
 from qiskit.circuit import Gate, Parameter
 from qiskit.circuit import library as lib
 from qiskit.circuit.library import CXGate, CZGate, UGate, UnitaryGate
@@ -447,6 +448,71 @@ class TestResynthesizeBlockPairs(QiskitTestCase):
         again = reused(outputs[0])
         self.assertEqual(Operator(again), Operator(qc))
         self.assertLessEqual(cx_count(again), cx_count(outputs[0]))
+
+    @data(False, True)
+    def test_bound_integer_cleanup(self, control_flow):
+        """A bound integer angle from QPY v16 must not reach the native cleanup panic."""
+        angle = Parameter("angle")
+        qc = build(PAIR)
+        if control_flow:
+            with qc.if_test((qc.clbits[0], True)):
+                qc.rz(angle.bind({angle: 1}), 3)
+        else:
+            qc.rz(angle.bind({angle: 1}), 3)
+        buffer = io.BytesIO()
+        qpy.dump(qc, buffer, version=16)
+        buffer.seek(0)
+        loaded = qpy.load(buffer)[0]
+        # PyO3's PanicException derives directly from BaseException. Force the old path
+        # to reproduce the crash, then verify that the matrix guard avoids that path.
+        with patch.object(bp, "_can_optimize_1q", return_value=True):
+            with self.assertRaisesRegex(
+                BaseException, "collect_1q_runs only collects gates that can produce a matrix"
+            ):
+                BlockPairs(basis_gates=["u", "cx"])(loaded)
+        out = BlockPairs(basis_gates=["u", "cx"])(loaded)
+        self.assertNotIn("swap", out.count_ops())
+        if control_flow:
+            self.assertEqual(
+                out.get_instructions("if_else")[0].operation.blocks,
+                loaded.get_instructions("if_else")[0].operation.blocks,
+            )
+        else:
+            self.assertEqual(Operator(out), Operator(qc))
+
+    @data(False, True)
+    def test_bound_integer_inside_run(self, has_unitary):
+        """Unread QPY integer angles cannot be recovered or silently omitted."""
+        angle = Parameter("angle")
+        qc = QuantumCircuit(5)
+        qc.swap(0, 1)
+        if has_unitary:
+            qc.unitary(Operator(lib.CXGate()).data, [0, 1])
+        qc.rz(angle.bind({angle: 1}), 0)
+        qc.cx(0, 2)
+        qc.cx(0, 1)
+        qc.swap(3, 4)
+        qc.cx(2, 3)
+        qc.cx(3, 4)
+        buffer = io.BytesIO()
+        qpy.dump(qc, buffer, version=16)
+        buffer.seek(0)
+        loaded = qpy.load(buffer)[0]
+        out = BlockPairs(basis_gates=["u", "cx"])(loaded)
+        self.assertEqual(Operator(out), Operator(qc))
+        self.assertEqual(out.count_ops().get("rz"), 1)
+        self.assertEqual(
+            [
+                (item.operation.params, item.qubits)
+                for item in out.data
+                if item.operation.name == "rz"
+            ],
+            [
+                (item.operation.params, item.qubits)
+                for item in loaded.data
+                if item.operation.name == "rz"
+            ],
+        )
 
     def test_classification_chunks(self):
         """Chunking and deferred classification preserve operation and phase bytes."""

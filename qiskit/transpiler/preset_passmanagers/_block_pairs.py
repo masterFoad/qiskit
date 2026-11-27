@@ -26,6 +26,7 @@ from qiskit._accelerate.consolidate_blocks import consolidate_blocks
 from qiskit._accelerate.two_qubit_decompose import two_qubit_local_invariants
 from qiskit._accelerate.unitary_synthesis import synthesize_unitary_matrix
 from qiskit.circuit.library import UnitaryGate
+from qiskit.converters import circuit_to_dag
 from qiskit.dagcircuit import DAGCircuit
 from qiskit.synthesis.two_qubit.two_qubit_decompose import two_qubit_cnot_decompose
 from qiskit.transpiler.basepasses import TransformationPass
@@ -257,7 +258,8 @@ class _ResynthesizeBlockPairs(TransformationPass):
         self._sequences = self._degree = None
 
     def _run(self, dag: DAGCircuit) -> DAGCircuit:
-        blocks, self._sequences = _collect_units(dag)
+        cleanup = [True]
+        blocks, self._sequences = _collect_units(dag, cleanup=cleanup)
         last = {}
         for block in blocks:
             earlier, last[block.wires] = last.get(block.wires), block
@@ -288,7 +290,10 @@ class _ResynthesizeBlockPairs(TransformationPass):
                         queued.add(other)
         # Release search data before write-back allocates replacement nodes.
         self._clear_caches()
-        if _write_back(dag, [block for block in blocks if block.changed], self._synthesis):
+        if (
+            _write_back(dag, [block for block in blocks if block.changed], self._synthesis)
+            and cleanup[0]
+        ):
             dag = self._optimize_1q.run(dag)
         return dag
 
@@ -467,7 +472,9 @@ def _product(nodes, slot_of):
     return gate if matrix is _I4 else matrix if gate is _I4 else gate @ matrix
 
 
-def _collect_units(dag: DAGCircuit) -> tuple[list[_Block], list[list[_Block | None]]]:
+def _collect_units(
+    dag: DAGCircuit, *, cleanup=None
+) -> tuple[list[_Block], list[list[_Block | None]]]:
     """Retain original positions and recover all readable runs on a mismatched pair."""
     wire_of = {qubit: index for index, qubit in enumerate(dag.qubits)}
     flat, ends, on_pair = array("q"), array("q", [0]), defaultdict(lambda: array("q"))
@@ -531,6 +538,8 @@ def _collect_units(dag: DAGCircuit) -> tuple[list[_Block], list[list[_Block | No
     blocks, sequences = [], [[] for _ in dag.qubits]
     for node in dag.topological_op_nodes():
         block = block_of.get(node._node_id)
+        if block is None and cleanup is not None and cleanup[0]:
+            cleanup[0] = _can_optimize_1q((node,))
         for qubit in node.qargs:
             wire = wire_of[qubit]
             if block is None or wire not in block.at:
@@ -542,6 +551,26 @@ def _collect_units(dag: DAGCircuit) -> tuple[list[_Block], list[list[_Block | No
     for block in blocks:
         block.at = tuple(block.at[wire] for wire in block.wires)
     return blocks, sequences
+
+
+def _can_optimize_1q(nodes) -> bool:
+    """Check the cleanup's matrix requirement for the gates that no block has read."""
+    for node in nodes:
+        # The 1q collector admits bound standard gates even when an older QPY file
+        # represents their angles as integers and the native gate cannot supply a matrix.
+        if (
+            node.num_qubits == 1
+            and node.is_standard_gate()
+            and not node.is_parameterized()
+            and node.matrix is None
+        ):
+            return False
+        if node.is_control_flow() and not all(
+            _can_optimize_1q(circuit_to_dag(body, copy_operations=False).op_nodes())
+            for body in node.op.blocks
+        ):
+            return False
+    return True
 
 
 def _write_back(dag: DAGCircuit, blocks: list[_Block], synthesis) -> bool:
