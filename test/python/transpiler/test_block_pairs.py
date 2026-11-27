@@ -38,6 +38,7 @@ from test import QiskitTestCase
 
 
 def build(gates, qubits=4, phase=0.37):
+    """Build tuple-described fixtures while retaining a nonzero global phase by default."""
     qc = QuantumCircuit(qubits, int(qubits > 2), global_phase=phase)
     for gate, wires, *params in gates:
         if isinstance(gate, Gate):
@@ -48,6 +49,7 @@ def build(gates, qubits=4, phase=0.37):
 
 
 def cx_count(qc):
+    """Count CX gates after consolidating and synthesizing into the same comparison basis."""
     basis = ["u", "cx"]
     passes = [ConsolidateBlocks(basis_gates=basis, force_consolidate=True), UnitarySynthesis(basis)]
     return PassManager(passes).run(qc).count_ops().get("cx", 0)
@@ -66,6 +68,7 @@ ROTATION = UGate(0.2, 0.3, 0.4)
 
 
 def unitary(gates):
+    """Encode a dressed two-qubit fixture without depending on its gate decomposition."""
     return UnitaryGate(Operator(build(gates, 2, 0)))
 
 
@@ -110,6 +113,7 @@ for target in (FIXED, BOUNDED):
 
 
 def entangler(angles, weak=False):
+    """Dress Pauli rotations to test generic and single-preserved-axis conjugation maps."""
     dress = (
         (lib.RYGate(0.371), lib.RYGate(-0.419))
         if weak
@@ -126,7 +130,8 @@ def entangler(angles, weak=False):
     return Operator(qc).data
 
 
-# Captured matrices from https://github.com/Qiskit/qiskit/issues/17443, in complex128 bits.
+# Issue 17443 matrices have dominant entries of magnitude 0.5 differing in their last bits.
+# Hex preserves the exact complex128 bits needed to reproduce the decomposer's miscount.
 CAPTURED_MATRICES = (
     np.frombuffer(
         bytes.fromhex(
@@ -160,6 +165,7 @@ CAPTURED_MATRICES = (
 @ddt
 class TestResynthesizeBlockPairs(QiskitTestCase):
     def setUp(self):
+        """Initialize the reusable pass and its property set before each test."""
         super().setUp()
         self.pass_ = BlockPairs()
         self.pass_(QuantumCircuit(2))
@@ -170,6 +176,7 @@ class TestResynthesizeBlockPairs(QiskitTestCase):
     )
     @unpack
     def test_gaps(self, name, basis):
+        """Test that gap rewrites preserve operators and reduce counts only in eligible cases."""
         qc = GAPS[name].copy()
         target = GenericBackendV2(qc.num_qubits, basis_gates=["u", basis], seed=1).target
         translated = UnitarySynthesis(["u", basis], target=target)(qc)
@@ -192,8 +199,10 @@ class TestResynthesizeBlockPairs(QiskitTestCase):
             )
 
     def test_captured_matrices(self):
+        """Test that last-bit matrix perturbations cannot bypass synthesis verification."""
         outputs = []
-        # Issue 17443 captures, equal up to -iYY: num_basis_gates gives 2 and 0, both need 2 CX.
+        # Matrices from https://github.com/Qiskit/qiskit/issues/17443 differ by -i YY.
+        # The decomposer reports 2 and 0 basis gates, but both matrices need 2 CX gates.
         for name, matrix in zip(("unperturbed", "perturbed"), CAPTURED_MATRICES):
             key = matrix.tobytes()
             self.assertEqual((self.pass_._cost(key, matrix), bp._bound(matrix)), (2, 2))
@@ -210,6 +219,7 @@ class TestResynthesizeBlockPairs(QiskitTestCase):
     @data(*product(("current", "candidate"), (0, 1)))
     @unpack
     def test_inexact_synthesis(self, kind, index):
+        """Test that inexact synthesis rejects original blocks or skips candidate matrices."""
         qc = GAPS["z_gap"].copy()
         first, second = bp._SWAP, CXGate().to_matrix()
         matrices = (first, second) if kind == "current" else (second @ first, second @ second)
@@ -218,6 +228,7 @@ class TestResynthesizeBlockPairs(QiskitTestCase):
         refused = []
 
         def synthesis(matrix, use_dag):
+            # The tolerance identifies the matrix that this mock must refuse.
             refused.append(bool(np.abs(matrix - rejected).max() < 1e-12))
             return invalid if refused[-1] else decompose(matrix, use_dag=use_dag)
 
@@ -227,9 +238,10 @@ class TestResynthesizeBlockPairs(QiskitTestCase):
         if kind == "current":
             self.assertEqual(out, qc)
         else:
-            # The refused candidate is skipped; other helpers still lower the count.
+            # Skip the refused candidate; other CX-equivalent gates can still lower the count.
             for item in out.data:
                 if item.operation.name == "unitary":
+                    # Use the mock's identification tolerance to exclude the refused matrix.
                     self.assertGreaterEqual(
                         np.abs(item.operation.to_matrix() - rejected).max(), 1e-12
                     )
@@ -244,6 +256,7 @@ class TestResynthesizeBlockPairs(QiskitTestCase):
     )
     @unpack
     def test_kept_axes(self, kind, angles, count):
+        """Test that conjugation preserves the expected orthonormal Pauli axes."""
         weak = kind == "weak"
         matrix = entangler(angles, weak)
         maps = bp._axis_maps(matrix[None])
@@ -254,9 +267,11 @@ class TestResynthesizeBlockPairs(QiskitTestCase):
                 continue
             before, after = state[1].T, state[2].T
             for axes in (before, after):
+                # Orthonormal axes should differ from exact inner products only by round-off.
                 np.testing.assert_allclose(axes @ axes.T, np.eye(count), atol=1e-14, rtol=0)
                 if weak:
                     expected = np.array([np.sin(rotation), 0, np.cos(rotation)])
+                    # Ignore the axis sign; SVD vectors can choose either orientation.
                     self.assertAlmostEqual(abs(axes[0] @ expected), 1, places=12)
             probes = bp._OWN[slot]
             source, projected = ((axes @ probes).reshape(count, 4, 4) for axes in (before, after))
@@ -274,12 +289,14 @@ class TestResynthesizeBlockPairs(QiskitTestCase):
         (np.pi / 4, np.pi / 4, np.pi / 4, 3),
     )
     def test_invariant_bound(self, case):
+        """Test that invariant bounds do not exceed verified synthesis CX counts."""
         matrix = entangler(tuple(-2 * angle for angle in case[:3]))
         self.assertEqual(bp._bound(matrix), case[3])
         if self.pass_._certified(matrix.tobytes(), matrix):
             self.assertLessEqual(case[3], self.pass_._cost(matrix.tobytes(), matrix))
 
     def test_natural_inexact_synthesis(self):
+        """Test that a naturally undercounted small rotation fails synthesis verification."""
         qc = QuantumCircuit(2)
         qc.rzz(1e-7, 0, 1)
         matrix = Operator(qc).data
@@ -288,6 +305,7 @@ class TestResynthesizeBlockPairs(QiskitTestCase):
         self.assertFalse(self.pass_._certified(key, matrix))
 
     def test_control_flow_boundary(self):
+        """Test that control flow stops a rewrite that an ordinary gap permits."""
         qc = build((SWAP,), 3)
         with qc.if_test((qc.clbits[0], 1)) as otherwise:
             qc.x(0)
@@ -302,6 +320,7 @@ class TestResynthesizeBlockPairs(QiskitTestCase):
         self.assertEqual(Operator(out), Operator(twin))
 
     def test_parameter_boundary(self):
+        """Test that an unbound parameter stops a rewrite and remains in the output."""
         theta = Parameter("theta")
         qc = build((SWAP, ("rz", (0,), theta), C02, C01), 3)
         out = self.pass_(qc)
@@ -315,6 +334,7 @@ class TestResynthesizeBlockPairs(QiskitTestCase):
         self.assertLess(cx_count(self.pass_(twin)), cx_count(twin))
 
     def test_bound_skips_synthesis(self):
+        """Test that a lower bound rules out an improvement before synthesis is called."""
         qc = QuantumCircuit(3)
         qc.unitary(random_unitary(4, seed=1), [0, 1])
         qc.rzz(0.4, 1, 2)
@@ -324,7 +344,8 @@ class TestResynthesizeBlockPairs(QiskitTestCase):
 
     @data("opaque", "no_direction", "after_local")
     def test_blocked_gap(self, kind):
-        # A reducible pair on (0, 1) whose gap on wire 0 passes no direction: nothing is priced.
+        """Test that an unsupported or axis-blocking gap prevents synthesis."""
+        # The gap has no supported preserved axis on qubit 0, so no synthesis is needed.
         blocker = (
             Gate("custom", 2, []) if kind == "opaque" else UnitaryGate(entangler((0.4, 0.5, 0.6)))
         )
@@ -336,6 +357,7 @@ class TestResynthesizeBlockPairs(QiskitTestCase):
     @data(*product((1, 2), (False, True)))
     @unpack
     def test_custom_gate(self, width, defined):
+        """Test that unsupported gates remain unchanged even when they have definitions."""
         gate = Gate("custom", width, [])
         if defined:
             gate = build((("x", (0,)),), width, phase=0).to_gate()
@@ -351,6 +373,7 @@ class TestResynthesizeBlockPairs(QiskitTestCase):
 
     @data(None, ("u", "cx"))
     def test_requeues(self, basis):
+        """Test that rewritten blocks are retried without recollecting the circuit."""
         qc = GAPS["touched_merged"].copy()
         with (
             patch.object(bp, "_collect_units", wraps=bp._collect_units) as collect,
@@ -363,6 +386,7 @@ class TestResynthesizeBlockPairs(QiskitTestCase):
 
     @data(bp._MAX_GAP, bp._MAX_GAP + 1)
     def test_gap_limit(self, length):
+        """Test that the gap bound includes its endpoint and rejects the next larger gap."""
         qc = build((SWAP, *(("cx", (0, 2 + i % 2)) for i in range(length)), C01))
         original = self.pass_._improve
 
@@ -378,8 +402,9 @@ class TestResynthesizeBlockPairs(QiskitTestCase):
             self.assertEqual(out, qc)
 
     def test_custom_gate_on_shared_wire(self):
-        # A gate the pass cannot read closes its own pair only: the pair on (0, 1) is rewritten
-        # although wire 0 also carries the custom gate.
+        """Test that an unsupported gate excludes only its own qubit pair."""
+        # An unsupported gate excludes its own qubit pair only: (0, 1) can be rewritten
+        # although qubit 0 also carries the custom gate.
         custom = build((("cz", (0, 1)),), 2, phase=0).to_gate()
         custom.name = "custom"
         pair = (C01, ("rz", (1,), 0.3), C01, Z02, C01, ("rz", (1,), 0.5), C01)
@@ -392,6 +417,7 @@ class TestResynthesizeBlockPairs(QiskitTestCase):
         self.assertEqual(Operator(out), Operator(qc))
 
     def test_deterministic(self):
+        """Test that fresh and reused passes produce identical first-run outputs."""
         qc = GAPS["chain"].copy()
         reused = BlockPairs(basis_gates=["u", "cx"])
         outputs = [reused(qc), reused(qc), BlockPairs(basis_gates=["u", "cx"])(qc)]
@@ -405,7 +431,8 @@ class TestResynthesizeBlockPairs(QiskitTestCase):
         self.assertLessEqual(cx_count(again), cx_count(outputs[0]))
 
     def test_tilted_start(self):
-        # The gap passes one direction only and it is none of X, Y, Z at the start of the gap.
+        """Test that a preserved axis outside X, Y and Z still permits a rewrite."""
+        # The gap preserves one Pauli axis outside X, Y and Z at its start.
         lam2, theta, lam1 = 0.37, 0.81, -1.2
         y, z = lib.YGate().to_matrix(), lib.ZGate().to_matrix()
         before = lib.RZGate(-lam2).to_matrix() @ y @ lib.RZGate(lam2).to_matrix()
@@ -422,7 +449,9 @@ class TestResynthesizeBlockPairs(QiskitTestCase):
         self.assertEqual(Operator(out), Operator(qc))
 
     def test_removed_run(self):
-        # ConsolidateBlocks removes the RXX gate (infidelity 5e-14) from its copy only.
+        """Test that a nonidentity run removed on the copy still blocks crossing its qubits."""
+        # ConsolidateBlocks removes RXX (infidelity 5e-14) only from its copy; the original
+        # rotation must still block crossing because it exceeds the entrywise identity tolerance.
         witness = (("cz", (0, 1)), ("rxx", (0, 2), -5e-7), ("cz", (0, 1)))
         qc = build(witness, 3)
         self.assertEqual(self.pass_(qc), qc)
@@ -435,9 +464,10 @@ class TestResynthesizeBlockPairs(QiskitTestCase):
     @data((None, True), (1e-12, False), (2e-15, True))
     @unpack
     def test_removed_run_boundary(self, angle, rewritten):
-        # ConsolidateBlocks removes the exact identity CX; CX from its copy, which is no change.
-        # ConsolidateBlocks removes RXX(angle) from its copy;
-        # entries are angle / 2 from the identity.
+        """Test that crossing removed runs respects the entrywise identity tolerance."""
+        # ConsolidateBlocks removes the cancelling CX pair or RXX(angle) from its copy.
+        # For these small angles, RXX differs from identity by about angle / 2 per entry,
+        # distinguishing a harmless removal from one that must stop the search.
         gap = (C02, C02) if angle is None else (("rxx", (0, 2), angle),)
         qc = build((("cz", (0, 1)), *gap, ("cz", (0, 1))), 3)
         out = self.pass_(qc)
@@ -448,6 +478,7 @@ class TestResynthesizeBlockPairs(QiskitTestCase):
         np.testing.assert_allclose(Operator(out).data, Operator(qc).data, rtol=0, atol=1e-9)
 
     def test_idle(self):
+        """Test that no rewrite returns the same DAG and preserves collection properties."""
         dag = circuit_to_dag(GAPS["identity_run"].copy())
         original, sentinel = copy.deepcopy(dag), object()
         self.pass_.property_set["block_list"] = self.pass_.property_set["run_list"] = sentinel
@@ -459,6 +490,7 @@ class TestResynthesizeBlockPairs(QiskitTestCase):
     @data(*product((2, 3), (None, "cx", "cz", "ecr")))
     @unpack
     def test_preset(self, level, basis):
+        """Test that presets run the pass once and preserve operators, layout and gate direction."""
         qc = GAPS["chain"].copy() if basis else build((H0, C01, ("rz", (1,), 0.3), C12), 3)
         line = CouplingMap.from_line(qc.num_qubits, bidirectional=False)
         backend = GenericBackendV2(qc.num_qubits, ["u", basis or "cx"], coupling_map=line, seed=1)
@@ -505,6 +537,7 @@ class TestResynthesizeBlockPairs(QiskitTestCase):
         {"optimization_method": "external"},
     )
     def test_disabled(self, config):
+        """Test that unsupported preset configurations omit post-optimization."""
         basis = None if "target" in config else ["u", "cx"]
         with (
             patch.object(
@@ -522,6 +555,7 @@ class TestResynthesizeBlockPairs(QiskitTestCase):
 
     @data(4, 5, 6)
     def test_routed(self, qubits):
+        """Test that post-routing rewrites preserve the physical circuit operator."""
         qc = random_circuit(qubits, 10, max_operands=2, seed=120 + qubits)
         qc.global_phase = 0.37
         coupling = CouplingMap.from_line(qubits)
