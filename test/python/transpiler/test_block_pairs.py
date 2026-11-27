@@ -448,6 +448,49 @@ class TestResynthesizeBlockPairs(QiskitTestCase):
         self.assertEqual(Operator(again), Operator(qc))
         self.assertLessEqual(cx_count(again), cx_count(outputs[0]))
 
+    def test_classification_chunks(self):
+        """Chunking and deferred classification preserve operation and phase bytes."""
+        qc = GAPS["chain"].copy()
+        expected = BlockPairs(basis_gates=["u", "cx"])(qc)
+        original = bp._axis_maps
+        with (
+            patch.object(bp, "_CLASSIFY_CHUNK", 2),
+            patch.object(bp, "_axis_maps", wraps=original) as classify,
+        ):
+            out = BlockPairs(basis_gates=["u", "cx"])(qc)
+        self.assertGreater(classify.call_count, 1)
+        self.assertTrue(all(len(call.args[0]) <= 2 for call in classify.call_args_list))
+        self.assertEqual((out.data, out.global_phase), (expected.data, expected.global_phase))
+
+    @data("_classify", "_improve", "_write_back", "cleanup")
+    def test_exception_releases_caches(self, stage):
+        """Failures during search or write-back release retained circuit data."""
+        pass_ = BlockPairs(basis_gates=["u", "cx"])
+        qc = GAPS["chain"].copy()
+        if stage == "_write_back":
+            owner, name = bp, stage
+        elif stage == "cleanup":
+            owner, name = pass_._optimize_1q, "run"
+        else:
+            owner, name = pass_, stage
+        with patch.object(owner, name, side_effect=RuntimeError("injected failure")):
+            with self.assertRaisesRegex(RuntimeError, "injected failure"):
+                pass_(qc)
+        for name in (
+            "_maps_of",
+            "_step_of",
+            "_rewrite_of",
+            "_synthesis_of",
+            "_helpers_of",
+            "_pending",
+        ):
+            self.assertFalse(getattr(pass_, name))
+        self.assertIsNone(pass_._sequences)
+        self.assertIsNone(pass_._degree)
+        out = pass_(qc)
+        expected = BlockPairs(basis_gates=["u", "cx"])(qc)
+        self.assertEqual((out.data, out.global_phase), (expected.data, expected.global_phase))
+
     def test_tilted_start(self):
         """Test that a preserved axis outside X, Y and Z still permits a rewrite."""
         # The gap preserves one Pauli axis outside X, Y and Z at its start.
@@ -510,8 +553,30 @@ class TestResynthesizeBlockPairs(QiskitTestCase):
         self.assertEqual(dag, original)
         self.assertEqual([(node._node_id, node.op) for node in dag.topological_op_nodes()], nodes)
         for block in blocks:
-            for node in block.nodes:
-                self.assertEqual(dag.node(node._node_id), node)
+            for node_id in block.ids:
+                self.assertEqual(dag.node(node_id)._node_id, node_id)
+
+    def test_unread_pair_without_supported_runs(self):
+        """An unread pair with a retained unitary has no supported-run lookup."""
+        qc = QuantumCircuit(5)
+        qc.unitary(np.eye(4), [3, 4])
+        custom = Gate("custom", 2, [])
+        qc.append(custom, [3, 4])
+        qc.swap(0, 1)
+        qc.cx(0, 2)
+        qc.cx(0, 1)
+        out = BlockPairs(basis_gates=["u", "cx"])(qc)
+        self.assertEqual(out.get_instructions("custom")[0].operation, custom)
+        self.assertNotIn("swap", out.count_ops())
+
+    def test_custom_gate_named_unitary(self):
+        """A custom gate named unitary stays opaque beside a rewriteable pair."""
+        qc = build(PAIR, 5)
+        custom = Gate("unitary", 2, [])
+        qc.append(custom, [3, 4])
+        out = BlockPairs(basis_gates=["u", "cx"])(qc)
+        self.assertEqual(out.get_instructions("unitary")[0].operation, custom)
+        self.assertNotIn("swap", out.count_ops())
 
     def test_idle(self):
         """Test that no rewrite returns the same DAG and preserves collection properties."""

@@ -15,12 +15,14 @@
 from __future__ import annotations
 
 import copy
+from array import array
 from collections import defaultdict, deque
 from itertools import chain
 from math import atan2, cos, fsum, sin
 
 import numpy as np
 
+from qiskit._accelerate.consolidate_blocks import consolidate_blocks
 from qiskit._accelerate.two_qubit_decompose import two_qubit_local_invariants
 from qiskit._accelerate.unitary_synthesis import synthesize_unitary_matrix
 from qiskit.circuit.library import UnitaryGate
@@ -28,7 +30,7 @@ from qiskit.dagcircuit import DAGCircuit
 from qiskit.synthesis.two_qubit.two_qubit_decompose import two_qubit_cnot_decompose
 from qiskit.transpiler.basepasses import TransformationPass
 from qiskit.transpiler.coupling import CouplingMap
-from qiskit.transpiler.passes import ConsolidateBlocks, Optimize1qGatesDecomposition
+from qiskit.transpiler.passes import Optimize1qGatesDecomposition
 from qiskit.transpiler.target import Target
 
 # Conjugation must keep a Pauli axis on its qubit within this Frobenius-norm tolerance.
@@ -36,6 +38,8 @@ from qiskit.transpiler.target import Target
 _COMMUTE_ATOL = 1e-12
 # A safety bound on adversarial inputs, in gap blocks per qubit; not tuned.
 _MAX_GAP = 400
+# Bound the temporary arrays used to classify distinct block matrices.
+_CLASSIFY_CHUNK = 4096
 # Each of these gates equals CX up to single-qubit gates, so CX count is the common cost.
 _CX_EQUIVALENT = frozenset({"cx", "cz", "ecr"})
 # Maximum entrywise error before trusting a synthesis's CX count. The 1e-10 threshold allows
@@ -153,18 +157,18 @@ class _Block:
         at: The block's position in the sequence on each qubit.
         matrix: The 4x4 unitary of the block.
         key: Matrix bytes used as a cache key.
-        nodes: The original circuit nodes, once matched to a collected run.
+        ids: The original circuit node ids, once matched to a collected run.
         before: The preceding block on the same pair, if its gap is within ``_MAX_GAP``.
         after: The following block on the same pair, if its gap is within ``_MAX_GAP``.
         cost: The CX count, once computed; None until then.
         changed: Whether a rewrite replaced the matrix and must be applied to the circuit.
     """
 
-    __slots__ = ("after", "at", "before", "changed", "cost", "key", "matrix", "nodes", "wires")
+    __slots__ = ("after", "at", "before", "changed", "cost", "ids", "key", "matrix", "wires")
 
     def __init__(self, wires, at, matrix):
         self.wires, self.at, self.matrix, self.key = wires, at, matrix, matrix.tobytes()
-        self.nodes = self.cost = self.before = self.after = None
+        self.ids = self.cost = self.before = self.after = None
         self.changed = False
 
 
@@ -193,8 +197,8 @@ class _ResynthesizeBlockPairs(TransformationPass):
 
     The circuit must be physical and its two-qubit basis gates should be ``cx``, ``cz`` or
     ``ecr``. Collect blocks once with :meth:`.DAGCircuit.collect_2q_runs` and
-    :class:`.ConsolidateBlocks` on a copy, recovering removed runs from their original
-    gates and positions. Only the top-level circuit is considered; control
+    forced native consolidation on a shallow copy, recovering removed runs from
+    their original gates and positions. Only the top-level circuit is considered; control
     flow, measurements, barriers and unsupported operations end a gap. A rewrite retries
     pairs with a changed block at an endpoint or inside their gap. Each rewrite lowers the
     total CX count, so the search terminates.
@@ -225,6 +229,7 @@ class _ResynthesizeBlockPairs(TransformationPass):
         # Matrix-keyed caches hold axis maps, tracked axes, rewrites and syntheses.
         # Results are reusable across circuits, but run() clears them to bound retained memory.
         self._maps_of, self._step_of, self._rewrite_of, self._synthesis_of = {}, {}, {}, {}
+        self._helpers_of, self._pending = {}, {}
         self._synthesis = self._optimize_1q = self._sequences = self._degree = None
         if target is not None or basis_gates:
             edges = set(coupling_map.get_edges()) if coupling_map is not None else set()
@@ -233,8 +238,26 @@ class _ResynthesizeBlockPairs(TransformationPass):
 
     def run(self, dag: DAGCircuit) -> DAGCircuit:
         """Rewrite the pairs of ``dag`` that improve and return the resulting DAG."""
+        try:
+            return self._run(dag)
+        finally:
+            self._clear_caches()
+
+    def _clear_caches(self):
+        """Release per-run matrices and circuit references, including on exceptional exits."""
+        for cache in (
+            self._maps_of,
+            self._step_of,
+            self._rewrite_of,
+            self._synthesis_of,
+            self._helpers_of,
+            self._pending,
+        ):
+            cache.clear()
+        self._sequences = self._degree = None
+
+    def _run(self, dag: DAGCircuit) -> DAGCircuit:
         blocks, self._sequences = _collect_units(dag)
-        self._classify(unit for line in self._sequences for unit in line if unit is not None)
         last = {}
         for block in blocks:
             earlier, last[block.wires] = last.get(block.wires), block
@@ -247,6 +270,9 @@ class _ResynthesizeBlockPairs(TransformationPass):
             len({unit.wires for unit in line if unit is not None}) for line in self._sequences
         ]
         queue = deque(block for block in blocks if block.after is not None)
+        if not queue:
+            return dag
+        self._classify(unit for line in self._sequences for unit in line if unit is not None)
         queued = set(queue)
         while queue:
             block = queue.popleft()
@@ -260,21 +286,38 @@ class _ResynthesizeBlockPairs(TransformationPass):
                     if other is not None and other.after is not None and other not in queued:
                         queue.append(other)
                         queued.add(other)
-        # Release circuit nodes and stored syntheses after the search.
-        for cache in (self._maps_of, self._step_of, self._rewrite_of, self._synthesis_of):
-            cache.clear()
-        self._sequences = self._degree = None
+        # Release search data before write-back allocates replacement nodes.
+        self._clear_caches()
         if _write_back(dag, [block for block in blocks if block.changed], self._synthesis):
             dag = self._optimize_1q.run(dag)
         return dag
 
     def _classify(self, blocks):
-        """Store the axis maps of the block matrices that have none yet, in one batch."""
-        new = {block.key: block.matrix for block in blocks if block.key not in self._maps_of}
+        """Store missing axis maps in batches with bounded temporary memory."""
+        new = {}
+        for block in blocks:
+            if block.key not in self._maps_of:
+                new[block.key] = block.matrix
+                if len(new) == _CLASSIFY_CHUNK:
+                    self._classify_matrices(new)
+                    new.clear()
+        self._classify_matrices(new)
+
+    def _classify_matrices(self, new):
         if new:
             maps = _axis_maps(np.array(list(new.values())))
             for index, key in enumerate(new):
                 self._maps_of[key] = [[part[index, qubit] for part in maps] for qubit in (0, 1)]
+
+    def _flush(self):
+        """Classify rewritten matrices when a gap first needs their axis maps."""
+        new = {key: matrix for key, matrix in self._pending.items() if key not in self._maps_of}
+        self._pending.clear()
+        keys = list(new)
+        for start in range(0, len(keys), _CLASSIFY_CHUNK):
+            self._classify_matrices(
+                {key: new[key] for key in keys[start : start + _CLASSIFY_CHUNK]}
+            )
 
     def _spanning(self, unit):
         """Yield the first block of every pair whose gap contains ``unit``.
@@ -301,6 +344,8 @@ class _ResynthesizeBlockPairs(TransformationPass):
                     return False
                 key = (state[0], unit.key, qubit := int(unit.wires[1] == wire))
                 if key not in self._step_of:
+                    if unit.key not in self._maps_of:
+                        self._flush()
                     self._step_of[key] = _step(state, *self._maps_of[unit.key][qubit])
                 state = self._step_of[key]
                 if state is None:
@@ -313,24 +358,28 @@ class _ResynthesizeBlockPairs(TransformationPass):
             return False
         for unit, (matrix, unit_key, cost) in zip((block, partner), self._rewrite_of[key]):
             unit.matrix, unit.key, unit.cost, unit.changed = matrix, unit_key, cost, True
-        # Retried pairs can contain either changed block in their gap; classify both in one batch.
-        self._classify((block, partner))
+        # Defer classification until a retried gap actually encounters a changed matrix.
+        self._pending[block.key], self._pending[partner.key] = block.matrix, partner.matrix
         return True
 
     def _cheapest(self, block, partner, states):
         """Return the first lowest-CX-count verified improvement as (matrix, key, cost)
         per block, or None if no candidate improves the pair.
         """
-        sides = []
-        for qubit, (_, start, current) in enumerate(states):
-            # Express start and end axes as operators for constructing CX-equivalent gates.
-            ends = np.stack((start.T, current.T), axis=1)
-            sides.append((ends @ _OWN[qubit]).reshape(-1, 2, 4, 4))
-        # G = (I + u + v - u v) / 2 is self-inverse for Pauli axes on distinct qubits.
-        # Try each axis pair, with the lower-numbered qubit's axis in the outer loop.
-        a, b = sides[0][:, None], sides[1][None, :]
-        helpers = ((_I4 + a + b - a @ b) / 2).reshape(-1, 2, 4, 4)
-        # G follows the first block; the gate G' moved through the gap precedes the second.
+        helper_key = (states[0][0], states[1][0])
+        helpers = self._helpers_of.get(helper_key)
+        if helpers is None:
+            sides = []
+            for qubit, (_, start, current) in enumerate(states):
+                # Per candidate the start and end directions as 4x4 operators on this qubit.
+                ends = np.stack((start.T, current.T), axis=1)
+                sides.append((ends @ _OWN[qubit]).reshape(-1, 2, 4, 4))
+            # One helper gate per pair of candidates, the lower wire's in the outer loop.
+            a, b = sides[0][:, None], sides[1][None, :]
+            helpers = self._helpers_of[helper_key] = ((_I4 + a + b - a @ b) / 2).reshape(
+                -1, 2, 4, 4
+            )
+        # g(s_a, s_b) follows the block; g(t_a, t_b) precedes its partner.
         matrices = list(zip(helpers[:, 0] @ block.matrix, partner.matrix @ helpers[:, 1]))
         bounds = [_bound(first) + _bound(second) for first, second in matrices]
         units = (block, partner)
@@ -421,29 +470,44 @@ def _product(nodes, slot_of):
 def _collect_units(dag: DAGCircuit) -> tuple[list[_Block], list[list[_Block | None]]]:
     """Retain original positions and recover all readable runs on a mismatched pair."""
     wire_of = {qubit: index for index, qubit in enumerate(dag.qubits)}
-    runs, by_pair, mismatched = [], defaultdict(list), set()
-    for run in dag.collect_2q_runs():
+    flat, ends, on_pair = array("q"), array("q", [0]), defaultdict(lambda: array("q"))
+    mismatched = set()
+    found_runs = dag.collect_2q_runs()
+    found_runs.reverse()
+    # Release each node run before allocating blocks that outlive collection.
+    while found_runs:
+        run = found_runs.pop()
         first = next((node for node in run if len(node.qargs) == 2), None)
-        if first is None:
-            continue
-        pair = tuple(sorted(wire_of[q] for q in first.qargs))
-        if not all(
-            (node.is_standard_gate() and all(isinstance(param, float) for param in node.params))
-            or isinstance(node.op, UnitaryGate)
-            for node in run
-        ):
-            mismatched.add(pair)
-            continue
-        runs.append(run)
-        by_pair[pair].append(run)
-    consolidate = ConsolidateBlocks(force_consolidate=True)
-    consolidate.property_set["block_list"], consolidate.property_set["run_list"] = runs, []
-    # Clone the graph and its node indices; consolidation reads shared operations and
-    # replaces scratch nodes without modifying the operations or the original graph.
-    scratch = consolidate.run(copy.copy(dag))
+        if first is not None:
+            pair = tuple(sorted(wire_of[q] for q in first.qargs))
+            if all(
+                (node.is_standard_gate() and all(isinstance(param, float) for param in node.params))
+                or isinstance(node.op, UnitaryGate)
+                for node in run
+            ):
+                on_pair[pair].append(len(ends) - 1)
+                flat.extend(node._node_id for node in run)
+                ends.append(len(flat))
+            else:
+                mismatched.add(pair)
+        del run, first
+    del found_runs
+    if all(len(group) < 2 for group in on_pair.values()):
+        return [], []
+    runs = [flat[ends[i] : ends[i + 1]] for i in range(len(ends) - 1)]
+    by_pair = {pair: [runs[index] for index in indices] for pair, indices in on_pair.items()}
+    del flat, ends, on_pair
+    # The native shallow copy clones the graph and retains its node indices.
+    scratch = copy.copy(dag)
+    consolidate_blocks(
+        scratch, decomposer=None, basis_gate_name="cx", force_consolidate=True, blocks=runs, runs=[]
+    )
     retained = defaultdict(list)
+    trusted = "unitary" not in dag.count_ops()
     for node in scratch.topological_op_nodes():
-        if len(node.qargs) == 2 and isinstance(node.op, UnitaryGate):
+        if len(node.qargs) == 2 and (
+            node.name == "unitary" if trusted else isinstance(node.op, UnitaryGate)
+        ):
             wires = tuple(wire_of[q] for q in node.qargs)
             matrix = np.asarray(node.matrix)
             pair = tuple(sorted(wires))
@@ -451,7 +515,7 @@ def _collect_units(dag: DAGCircuit) -> tuple[list[_Block], list[list[_Block | No
     mismatched |= {
         pair
         for pair in by_pair.keys() | retained.keys()
-        if len(by_pair[pair]) != len(retained[pair])
+        if len(by_pair.get(pair, ())) != len(retained[pair])
     }
     # Recover the entire pair; never align a partial native list or drop an original run.
     block_of = {}
@@ -459,11 +523,11 @@ def _collect_units(dag: DAGCircuit) -> tuple[list[_Block], list[list[_Block | No
         matrices = retained[wires]
         if wires in mismatched:
             slots = {dag.qubits[wire]: slot for slot, wire in enumerate(wires)}
-            matrices = [_product(run, slots) for run in originals]
-        for run, matrix in zip(originals, matrices):
+            matrices = [_product(map(dag.node, ids), slots) for ids in originals]
+        for ids, matrix in zip(originals, matrices):
             block = _Block(wires, {}, matrix)
-            block.nodes = run
-            block_of.update((node._node_id, block) for node in run)
+            block.ids = ids
+            block_of.update((node_id, block) for node_id in ids)
     blocks, sequences = [], [[] for _ in dag.qubits]
     for node in dag.topological_op_nodes():
         block = block_of.get(node._node_id)
@@ -475,7 +539,6 @@ def _collect_units(dag: DAGCircuit) -> tuple[list[_Block], list[list[_Block | No
                         blocks.append(block)
                     block.at[wire] = len(sequences[wire])
                 sequences[wire].append(block)
-    # Axis transport and the worklist use positions in the same order as block.wires.
     for block in blocks:
         block.at = tuple(block.at[wire] for wire in block.wires)
     return blocks, sequences
@@ -489,7 +552,9 @@ def _write_back(dag: DAGCircuit, blocks: list[_Block], synthesis) -> bool:
         wire_pos_map = {dag.qubits[wire]: index for index, wire in enumerate(block.wires)}
         gate = UnitaryGate(block.matrix, check_input=False)
         # Blocks come from collect_2q_runs, so replacing one cannot create a cycle.
-        node = dag.replace_block_with_op(block.nodes, gate, wire_pos_map, cycle_check=False)
+        node = dag.replace_block_with_op(
+            [dag.node(node_id) for node_id in block.ids], gate, wire_pos_map, cycle_check=False
+        )
         if synthesis is not None:
             target, basis_gates, edges, approximation_degree = synthesis
             # Synthesis reads only this block's edges; a call with the whole set copies it.
