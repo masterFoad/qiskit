@@ -16,6 +16,8 @@ from __future__ import annotations
 
 import copy
 from collections import defaultdict, deque
+from itertools import chain
+from math import atan2, cos, fsum, sin
 
 import numpy as np
 
@@ -42,9 +44,6 @@ _SYNTHESIS_ATOL = 1e-10
 # A conservative tolerance for _bound, above _SYNTHESIS_ATOL to allow invariant sensitivity.
 # Lower bounds only prune candidates; the synthesis check still verifies every accepted rewrite.
 _INVARIANT_ATOL = 1e-6
-# Consolidation can drop nearly-identity runs. Cross them only within round-off of identity
-# up to phase: 1e-14 leaves room for cancelling gate pairs while retaining small rotations.
-_IDENTITY_ATOL = 1e-14
 # Use the standard CX decomposer for counts and for checking that its synthesis is accurate.
 _DECOMPOSER = two_qubit_cnot_decompose
 # Identities for a single qubit and a two-qubit block, whose matrices have dimensions 2 and 4.
@@ -194,7 +193,8 @@ class _ResynthesizeBlockPairs(TransformationPass):
 
     The circuit must be physical and its two-qubit basis gates should be ``cx``, ``cz`` or
     ``ecr``. Collect blocks once with :meth:`.DAGCircuit.collect_2q_runs` and
-    :class:`.ConsolidateBlocks` on a copy. Only the top-level circuit is considered; control
+    :class:`.ConsolidateBlocks` on a copy, recovering removed runs from their original
+    gates and positions. Only the top-level circuit is considered; control
     flow, measurements, barriers and unsupported operations end a gap. A rewrite retries
     pairs with a changed block at an endpoint or inside their gap. Each rewrite lowers the
     total CX count, so the search terminates.
@@ -385,86 +385,106 @@ class _ResynthesizeBlockPairs(TransformationPass):
         return entry[1]
 
 
-def _inexact_identity(run, pair, wire_of) -> bool:
-    """Check whether a consolidation-removed run on ``pair`` is too far from identity
-    up to phase to cross safely, using the entrywise bound ``_IDENTITY_ATOL``.
-    """
-    matrix = _I4
-    for node in run:
-        gate = node.matrix
-        if gate is None:
-            return True
-        wires = [pair.index(wire_of[qubit]) for qubit in node.qargs]
-        if wires == [1, 0]:
-            gate = _SWAP @ gate @ _SWAP
-        elif wires == [0]:
-            gate = np.kron(_I2, gate)
-        elif wires == [1]:
-            gate = np.kron(gate, _I2)
-        matrix = gate @ matrix
-    trace = np.trace(matrix) / 4
-    # ConsolidateBlocks drops runs with identity fidelity within 1e-12 of 1, corresponding
-    # to |trace| / 4 above about 1 - 6.25e-13. This looser prefilter cannot miss such a run;
-    # the entrywise check below decides whether crossing it is safe.
-    if abs(trace) <= 1 - 1e-11:
-        return False
-    return np.abs(matrix - trace / abs(trace) * _I4).max() > _IDENTITY_ATOL
+def _on(op, slot):
+    """Embed a one-qubit operator in a two-qubit matrix, with slot 0 the low bit."""
+    out = np.zeros((4, 4), dtype=complex)
+    if slot == 0:
+        out[:2, :2] = out[2:, 2:] = op
+    else:
+        out[::2, ::2] = out[1::2, 1::2] = op
+    return out
+
+
+def _product(nodes, slot_of):
+    """Original run product, grouping independent one-qubit factors before each 2q gate."""
+    matrix, local = _I4, [_I2, _I2]
+    for node in nodes:
+        slots = [slot_of[qubit] for qubit in node.qargs]
+        if len(slots) == 1:
+            slot = slots[0]
+            local[slot] = node.matrix if local[slot] is _I2 else node.matrix @ local[slot]
+            continue
+        gate = node.matrix if slots == [0, 1] else _SWAP @ node.matrix @ _SWAP
+        for slot in (1, 0):
+            if local[slot] is not _I2:
+                gate = gate @ _on(local[slot], slot)
+        matrix = gate if matrix is _I4 else gate @ matrix
+        local = [_I2, _I2]
+    gate = _I4
+    for slot in (1, 0):
+        if local[slot] is not _I2:
+            factor = _on(local[slot], slot)
+            gate = factor if gate is _I4 else gate @ factor
+    return gate if matrix is _I4 else matrix if gate is _I4 else gate @ matrix
 
 
 def _collect_units(dag: DAGCircuit) -> tuple[list[_Block], list[list[_Block | None]]]:
-    """Return pairable blocks in circuit order and the block sequence on each qubit.
-
-    None in a sequence marks an operation outside a usable block and ends a search reaching it.
-    """
+    """Retain original positions and recover all readable runs on a mismatched pair."""
     wire_of = {qubit: index for index, qubit in enumerate(dag.qubits)}
-    runs, runs_on, unread, closed = [], defaultdict(list), set(), set()
+    runs, by_pair, mismatched = [], defaultdict(list), set()
     for run in dag.collect_2q_runs():
         first = next((node for node in run if len(node.qargs) == 2), None)
-        if first is not None:
-            pair = tuple(sorted(wire_of[q] for q in first.qargs))
-            if all(node.is_standard_gate() or isinstance(node.op, UnitaryGate) for node in run):
-                runs.append(run)
-                runs_on[pair].append(run)
-            else:
-                # An unsupported operation excludes this qubit pair from candidate endpoints.
-                unread.add(pair)
+        if first is None:
+            continue
+        pair = tuple(sorted(wire_of[q] for q in first.qargs))
+        if not all(
+            (node.is_standard_gate() and all(isinstance(param, float) for param in node.params))
+            or isinstance(node.op, UnitaryGate)
+            for node in run
+        ):
+            mismatched.add(pair)
+            continue
+        runs.append(run)
+        by_pair[pair].append(run)
     consolidate = ConsolidateBlocks(force_consolidate=True)
-    consolidate.property_set["block_list"] = runs
-    consolidate.property_set["run_list"] = []
-    scratch = consolidate.run(copy.deepcopy(dag))
-    blocks, found, sequences = [], defaultdict(list), [[] for _ in dag.qubits]
+    consolidate.property_set["block_list"], consolidate.property_set["run_list"] = runs, []
+    # Clone the graph and its node indices; consolidation reads shared operations and
+    # replaces scratch nodes without modifying the operations or the original graph.
+    scratch = consolidate.run(copy.copy(dag))
+    retained = defaultdict(list)
     for node in scratch.topological_op_nodes():
-        wires = tuple(wire_of[q] for q in node.qargs)
-        unit = None
-        # Check the type: another operation may also be named "unitary".
-        if len(wires) == 2 and isinstance(node.op, UnitaryGate):
+        if len(node.qargs) == 2 and isinstance(node.op, UnitaryGate):
+            wires = tuple(wire_of[q] for q in node.qargs)
+            matrix = np.asarray(node.matrix)
             pair = tuple(sorted(wires))
-            matrix = np.asarray(node.matrix) if wires == pair else _SWAP @ node.matrix @ _SWAP
-            unit = _Block(pair, tuple(len(sequences[wire]) for wire in pair), matrix)
-            blocks.append(unit)
-            found[pair].append(unit)
-        for wire in wires:
-            sequences[wire].append(unit)
-    # Matching blocks to runs by position fails for unsupported or consolidation-removed runs.
-    # Exclude the remaining blocks of that pair from endpoints and gaps. A removed run's qubits
-    # can still be crossed only if the run is identity up to phase within _IDENTITY_ATOL.
-    for pair in found.keys() | runs_on.keys():
-        if pair in unread or len(found[pair]) != len(runs_on[pair]):
-            if any(_inexact_identity(run, pair, wire_of) for run in runs_on[pair]):
-                closed.update(pair)
-            for unit in found[pair]:
-                for wire, at in zip(unit.wires, unit.at):
-                    sequences[wire][at] = None
-        else:
-            for unit, run in zip(found[pair], runs_on[pair]):
-                unit.nodes = run
-    return [
-        unit for unit in blocks if unit.nodes is not None and closed.isdisjoint(unit.wires)
-    ], sequences
+            retained[pair].append(matrix if wires == pair else _SWAP @ matrix @ _SWAP)
+    mismatched |= {
+        pair
+        for pair in by_pair.keys() | retained.keys()
+        if len(by_pair[pair]) != len(retained[pair])
+    }
+    # Recover the entire pair; never align a partial native list or drop an original run.
+    block_of = {}
+    for wires, originals in by_pair.items():
+        matrices = retained[wires]
+        if wires in mismatched:
+            slots = {dag.qubits[wire]: slot for slot, wire in enumerate(wires)}
+            matrices = [_product(run, slots) for run in originals]
+        for run, matrix in zip(originals, matrices):
+            block = _Block(wires, {}, matrix)
+            block.nodes = run
+            block_of.update((node._node_id, block) for node in run)
+    blocks, sequences = [], [[] for _ in dag.qubits]
+    for node in dag.topological_op_nodes():
+        block = block_of.get(node._node_id)
+        for qubit in node.qargs:
+            wire = wire_of[qubit]
+            if block is None or wire not in block.at:
+                if block is not None:
+                    if not block.at:
+                        blocks.append(block)
+                    block.at[wire] = len(sequences[wire])
+                sequences[wire].append(block)
+    # Axis transport and the worklist use positions in the same order as block.wires.
+    for block in blocks:
+        block.at = tuple(block.at[wire] for wire in block.wires)
+    return blocks, sequences
 
 
 def _write_back(dag: DAGCircuit, blocks: list[_Block], synthesis) -> bool:
-    """Apply changed block matrices, returning whether any block was synthesized."""
+    """Replace changed blocks, returning whether any synthesis was written."""
+    written = False
+    initial_phase, phases = dag.global_phase, []
     for block in blocks:
         wire_pos_map = {dag.qubits[wire]: index for index, wire in enumerate(block.wires)}
         gate = UnitaryGate(block.matrix, check_input=False)
@@ -473,9 +493,22 @@ def _write_back(dag: DAGCircuit, blocks: list[_Block], synthesis) -> bool:
         if synthesis is not None:
             target, basis_gates, edges, approximation_degree = synthesis
             # Synthesis reads only this block's edges; a call with the whole set copies it.
-            edges = edges & {block.wires, block.wires[::-1]}
+            local_edges = edges & {block.wires, block.wires[::-1]}
             synthesized = synthesize_unitary_matrix(
-                block.matrix, list(block.wires), target, basis_gates, edges, approximation_degree
+                block.matrix,
+                list(block.wires),
+                target,
+                basis_gates,
+                local_edges,
+                approximation_degree,
             )
+            phases.append(synthesized.global_phase)
             dag.substitute_node_with_dag(node, synthesized)
-    return synthesis is not None and bool(blocks)
+            written = True
+    if written:
+        if isinstance(initial_phase, float):
+            initial_phase = atan2(sin(initial_phase), cos(initial_phase))
+        total = fsum(phases)
+        reduced = atan2(sin(total), cos(total))
+        dag.global_phase = initial_phase + reduced + fsum(chain(phases, (-total,)))
+    return written

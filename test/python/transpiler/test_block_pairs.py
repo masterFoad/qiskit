@@ -94,7 +94,7 @@ GAPS = {
     "degenerate": (("h", (0,)), ("iswap", (0, 1)), ("ry", (1,), 0.3), C02, C01),
     "weak_entangler": (SWAP, RZ, ("rzz", (0, 2), 1e-3), RZ_INV, C01),
 }
-UNMODIFIED = {"noncontrolled", "incompatible", "measure", "barrier", "identity_run"}
+UNMODIFIED = {"noncontrolled", "incompatible", "measure", "barrier"}
 GAPS = {name: build(gates, 5 if name == "touched_merged" else 4) for name, gates in GAPS.items()}
 
 
@@ -194,9 +194,27 @@ class TestResynthesizeBlockPairs(QiskitTestCase):
             self.assertNotIn("unitary", out.count_ops())
         if name in ("identity_run", "several_runs"):
             blocks, _ = bp._collect_units(circuit_to_dag(translated))
-            self.assertEqual(
-                sum(b.wires == (0, 1) for b in blocks), 3 if name == "several_runs" else 0
-            )
+            self.assertEqual(sum(b.wires == (0, 1) for b in blocks), 3)
+
+    def test_recover_identity_run(self):
+        # The initial CX; CX vanishes from the consolidation copy. Its pair must still
+        # expose the later SWAP and CX blocks, with the original gaps between them.
+        qc = GAPS["identity_run"].copy()
+        out = BlockPairs(basis_gates=["u", "cx"])(qc)
+        self.assertLess(cx_count(out), cx_count(qc))
+        self.assertLessEqual(np.linalg.norm(Operator(out).data - Operator(qc).data, ord=2), 1e-9)
+
+    def test_recover_near_identity_run(self):
+        # Retain a removed, nonzero gap on reversed wires instead of erasing its action.
+        qc = build((("cz", (0, 1)), ("rxx", (2, 0), 1e-13), ("cz", (0, 1))), 3)
+        blocks, lines = bp._collect_units(circuit_to_dag(qc))
+        gap = next(block for block in blocks if block.wires == (0, 2))
+        pair = [block for block in blocks if block.wires == (0, 1)]
+        self.assertEqual(len(pair), 2)
+        self.assertGreater(np.max(np.abs(gap.matrix - np.eye(4))), 1e-14)
+        self.assertEqual(lines[0][pair[0].at[0] + 1 : pair[1].at[0]], [gap])
+        out = BlockPairs(basis_gates=["u", "cx"])(qc)
+        self.assertLessEqual(np.linalg.norm(Operator(out).data - Operator(qc).data, ord=2), 1e-9)
 
     def test_captured_matrices(self):
         """Test that last-bit matrix perturbations cannot bypass synthesis verification."""
@@ -477,9 +495,27 @@ class TestResynthesizeBlockPairs(QiskitTestCase):
         self.assertLess(cx_count(out), cx_count(qc))
         np.testing.assert_allclose(Operator(out).data, Operator(qc).data, rtol=0, atol=1e-9)
 
+    def test_collection_shallow_copy(self):
+        """Scratch consolidation preserves original node IDs, operations and bodies."""
+        qc = GAPS["chain"].copy()
+        qc.metadata = {"nested": [1, 2]}
+        with qc.if_test((qc.clbits[0], True)):
+            qc.cx(0, 1)
+            qc.cx(0, 1)
+        dag = circuit_to_dag(qc)
+        original = copy.deepcopy(dag)
+        nodes = [(node._node_id, node.op) for node in dag.topological_op_nodes()]
+        blocks, _ = bp._collect_units(dag)
+        self.assertTrue(blocks)
+        self.assertEqual(dag, original)
+        self.assertEqual([(node._node_id, node.op) for node in dag.topological_op_nodes()], nodes)
+        for block in blocks:
+            for node in block.nodes:
+                self.assertEqual(dag.node(node._node_id), node)
+
     def test_idle(self):
         """Test that no rewrite returns the same DAG and preserves collection properties."""
-        dag = circuit_to_dag(GAPS["identity_run"].copy())
+        dag = circuit_to_dag(GAPS["barrier"].copy())
         original, sentinel = copy.deepcopy(dag), object()
         self.pass_.property_set["block_list"] = self.pass_.property_set["run_list"] = sentinel
         self.assertIs(self.pass_.run(dag), dag)
