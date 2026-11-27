@@ -37,11 +37,12 @@ from qiskit.transpiler.target import Target
 # Conjugation must keep a Pauli axis on its qubit within this Frobenius-norm tolerance.
 # Keep it near round-off to limit the error accumulated while moving through gap blocks.
 _COMMUTE_ATOL = 1e-12
-# A safety bound on adversarial inputs, in gap blocks per qubit; not tuned.
+# Limit each gap to 400 blocks per qubit to bound work on adversarial inputs; not tuned.
 _MAX_GAP = 400
-# Bound the temporary arrays used to classify distinct block matrices.
+# Batch 4096 matrices to bound temporary arrays without changing rewrite acceptance.
 _CLASSIFY_CHUNK = 4096
 # Each of these gates equals CX up to single-qubit gates, so CX count is the common cost.
+# Imported by preset_passmanagers.common to check whether the target uses this cost basis.
 _CX_EQUIVALENT = frozenset({"cx", "cz", "ecr"})
 # Maximum entrywise error before trusting a synthesis's CX count. The 1e-10 threshold allows
 # round-off while rejecting the inexact syntheses in https://github.com/Qiskit/qiskit/issues/17443.
@@ -102,8 +103,9 @@ def _axis_maps(matrices):
     spread = (moved @ _BOTH.conj().swapaxes(-1, -2)).real.swapaxes(-1, -2) / 2
     _, values, right = np.linalg.svd(spread, full_matrices=False)
     count = np.count_nonzero(values <= _COMMUTE_ATOL, axis=-1)
-    # If two axes stay on the qubit, their product gives the third. Exactly two zero singular
-    # values can only be round-off; conservatively treat the block as preserving none.
+    # Exact preservation of two axes implies the third, so two near-zero singular values are
+    # ambiguous. Record no preserved axis: this stops an unconstrained qubit, while a qubit
+    # with a tracked axis still relies on the error check in _step.
     count = np.where(count == 2, 0, count)
     # Singular values are descending, so the last right-singular vector is the preserved axis.
     return count, right[..., 2, :], values[..., None] * right, image
@@ -155,7 +157,7 @@ class _Block:
 
     Attributes:
         wires: The two circuit qubit indices, with the lower index as matrix qubit 0.
-        at: The block's position in the sequence on each qubit.
+        at: Per-qubit sequence positions, a dict during collection and a tuple afterwards.
         matrix: The 4x4 unitary of the block.
         key: Matrix bytes used as a cache key.
         ids: The original circuit node ids, once matched to a collected run.
@@ -227,8 +229,7 @@ class _ResynthesizeBlockPairs(TransformationPass):
             approximation_degree: the approximation degree of the synthesis of changed blocks.
         """
         super().__init__()
-        # Matrix-keyed caches hold axis maps, tracked axes, rewrites and syntheses.
-        # Results are reusable across circuits, but run() clears them to bound retained memory.
+        # Matrix-keyed caches reuse work within a run; clearing them releases circuit data.
         self._maps_of, self._step_of, self._rewrite_of, self._synthesis_of = {}, {}, {}, {}
         self._helpers_of, self._pending = {}, {}
         self._synthesis = self._optimize_1q = self._sequences = self._degree = None
@@ -309,6 +310,7 @@ class _ResynthesizeBlockPairs(TransformationPass):
         self._classify_matrices(new)
 
     def _classify_matrices(self, new):
+        """Compute and cache axis maps for ``new``, a mapping of matrix bytes to matrices."""
         if new:
             maps = _axis_maps(np.array(list(new.values())))
             for index, key in enumerate(new):
@@ -325,9 +327,9 @@ class _ResynthesizeBlockPairs(TransformationPass):
             )
 
     def _spanning(self, unit):
-        """Yield the first block of every pair whose gap contains ``unit``.
+        """Yield preceding blocks whose pairs may span ``unit``.
 
-        On each qubit of ``unit``, find the nearest earlier block of each other qubit pair.
+        On each qubit, find the nearest earlier block of each other pair within ``_MAX_GAP``.
         """
         for wire, position in zip(unit.wires, unit.at):
             line, seen = self._sequences[wire], {unit.wires}
@@ -376,7 +378,7 @@ class _ResynthesizeBlockPairs(TransformationPass):
         if helpers is None:
             sides = []
             for qubit, (_, start, current) in enumerate(states):
-                # Per candidate the start and end directions as 4x4 operators on this qubit.
+                # Embed each candidate's start and end axes on its qubit of the 4x4 block.
                 ends = np.stack((start.T, current.T), axis=1)
                 sides.append((ends @ _OWN[qubit]).reshape(-1, 2, 4, 4))
             # One helper gate per pair of candidates, the lower wire's in the outer loop.
@@ -384,7 +386,7 @@ class _ResynthesizeBlockPairs(TransformationPass):
             helpers = self._helpers_of[helper_key] = ((_I4 + a + b - a @ b) / 2).reshape(
                 -1, 2, 4, 4
             )
-        # g(s_a, s_b) follows the block; g(t_a, t_b) precedes its partner.
+        # Circuit order puts the start helper after the block and the end helper before its partner.
         matrices = list(zip(helpers[:, 0] @ block.matrix, partner.matrix @ helpers[:, 1]))
         bounds = [_bound(first) + _bound(second) for first, second in matrices]
         units = (block, partner)
@@ -412,8 +414,10 @@ class _ResynthesizeBlockPairs(TransformationPass):
         return None
 
     def _cost(self, key, matrix) -> int:
-        """The CX count of the synthesis of ``matrix``.  The synthesis is kept with it until
-        :meth:`_certified` replaces it by the result of its check."""
+        """Return the cached synthesis CX count of ``matrix``.
+
+        Keep its synthesis until :meth:`_certified` replaces it with the verification result.
+        """
         if key not in self._synthesis_of:
             synthesis = _DECOMPOSER(matrix, use_dag=True)
             self._synthesis_of[key] = [synthesis.count_ops().get("cx", 0), synthesis]
@@ -450,7 +454,7 @@ def _on(op, slot):
 
 
 def _product(nodes, slot_of):
-    """Original run product, grouping independent one-qubit factors before each 2q gate."""
+    """Multiply an original run, grouping independent one-qubit factors before each 2q gate."""
     matrix, local = _I4, [_I2, _I2]
     for node in nodes:
         slots = [slot_of[qubit] for qubit in node.qargs]
@@ -475,7 +479,13 @@ def _product(nodes, slot_of):
 def _collect_units(
     dag: DAGCircuit, *, cleanup=None
 ) -> tuple[list[_Block], list[list[_Block | None]]]:
-    """Retain original positions and recover all readable runs on a mismatched pair."""
+    """Collect supported blocks and their positions in each qubit's sequence.
+
+    Sequence entries are blocks or None for operations that stop a gap search. Match native
+    consolidation matrices to original runs. If a pair has an unsupported run, or its native
+    and original run counts differ, recover every supported run on that pair from its original
+    gates. Leave the input DAG unchanged.
+    """
     wire_of = {qubit: index for index, qubit in enumerate(dag.qubits)}
     flat, ends, on_pair = array("q"), array("q", [0]), defaultdict(lambda: array("q"))
     mismatched = set()
@@ -510,6 +520,7 @@ def _collect_units(
         scratch, decomposer=None, basis_gate_name="cx", force_consolidate=True, blocks=runs, runs=[]
     )
     retained = defaultdict(list)
+    # Without original unitary-named operations, the name identifies native consolidation output.
     trusted = "unitary" not in dag.count_ops()
     for node in scratch.topological_op_nodes():
         if len(node.qargs) == 2 and (
@@ -554,7 +565,10 @@ def _collect_units(
 
 
 def _can_optimize_1q(nodes) -> bool:
-    """Check the cleanup's matrix requirement for the gates that no block has read."""
+    """Check that bound standard 1q gates outside blocks supply matrices for cleanup.
+
+    Check control-flow bodies too, because whole-circuit cleanup also visits them.
+    """
     for node in nodes:
         # The 1q collector admits bound standard gates even when an older QPY file
         # represents their angles as integers and the native gate cannot supply a matrix.
@@ -604,5 +618,6 @@ def _write_back(dag: DAGCircuit, blocks: list[_Block], synthesis) -> bool:
             initial_phase = atan2(sin(initial_phase), cos(initial_phase))
         total = fsum(phases)
         reduced = atan2(sin(total), cos(total))
+        # Reduce the rounded phase sum modulo 2*pi, then add back its rounding residual.
         dag.global_phase = initial_phase + reduced + fsum(chain(phases, (-total,)))
     return written

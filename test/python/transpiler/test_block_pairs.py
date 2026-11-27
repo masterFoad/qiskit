@@ -65,6 +65,7 @@ RZ, RZ_INV = ("rz", (0,), 0.3), ("rz", (0,), -0.3)
 PAIR = (SWAP, C02, C01)
 CHAIN = (C21, C12, Z23, C32, C12, S32, Z03, C32, Z03, C01, Z02, Z03, S23, C31, Z12)
 TOUCHED = (C01, S23, C02, C01, C02, ("cx", (2, 4)), ("cx", (2, 3)))
+# Generic nonzero Euler angles exercise axes outside X, Y and Z.
 ROTATION = UGate(0.2, 0.3, 0.4)
 
 
@@ -198,15 +199,14 @@ class TestResynthesizeBlockPairs(QiskitTestCase):
             self.assertEqual(sum(b.wires == (0, 1) for b in blocks), 3)
 
     def test_recover_identity_run(self):
-        # The initial CX; CX vanishes from the consolidation copy. Its pair must still
-        # expose the later SWAP and CX blocks, with the original gaps between them.
+        """Test that a vanished CX; CX run retains the later blocks and their original gaps."""
         qc = GAPS["identity_run"].copy()
         out = BlockPairs(basis_gates=["u", "cx"])(qc)
         self.assertLess(cx_count(out), cx_count(qc))
         self.assertLessEqual(np.linalg.norm(Operator(out).data - Operator(qc).data, ord=2), 1e-9)
 
     def test_recover_near_identity_run(self):
-        # Retain a removed, nonzero gap on reversed wires instead of erasing its action.
+        """Test that a removed, nonzero gap on reversed wires retains its action."""
         qc = build((("cz", (0, 1)), ("rxx", (2, 0), 1e-13), ("cz", (0, 1))), 3)
         blocks, lines = bp._collect_units(circuit_to_dag(qc))
         gap = next(block for block in blocks if block.wires == (0, 2))
@@ -221,7 +221,7 @@ class TestResynthesizeBlockPairs(QiskitTestCase):
         """Test that last-bit matrix perturbations cannot bypass synthesis verification."""
         outputs = []
         # Matrices from https://github.com/Qiskit/qiskit/issues/17443 differ by -i YY.
-        # The decomposer reports 2 and 0 basis gates, but both matrices need 2 CX gates.
+        # num_basis_gates reports 2 and 0, but both emitted syntheses require 2 CX gates.
         for name, matrix in zip(("unperturbed", "perturbed"), CAPTURED_MATRICES):
             key = matrix.tobytes()
             self.assertEqual((self.pass_._cost(key, matrix), bp._bound(matrix)), (2, 2))
@@ -451,7 +451,7 @@ class TestResynthesizeBlockPairs(QiskitTestCase):
 
     @data(False, True)
     def test_bound_integer_cleanup(self, control_flow):
-        """A bound integer angle from QPY v16 must not reach the native cleanup panic."""
+        """Test that a bound integer angle from QPY v16 avoids the native cleanup panic."""
         angle = Parameter("angle")
         qc = build(PAIR)
         if control_flow:
@@ -482,7 +482,7 @@ class TestResynthesizeBlockPairs(QiskitTestCase):
 
     @data(False, True)
     def test_bound_integer_inside_run(self, has_unitary):
-        """Unread QPY integer angles cannot be recovered or silently omitted."""
+        """Test that unread QPY integer angles are retained without matrix recovery."""
         angle = Parameter("angle")
         qc = QuantumCircuit(5)
         qc.swap(0, 1)
@@ -515,7 +515,7 @@ class TestResynthesizeBlockPairs(QiskitTestCase):
         )
 
     def test_classification_chunks(self):
-        """Chunking and deferred classification preserve operation and phase bytes."""
+        """Test that chunking and deferred classification preserve operation and phase bytes."""
         qc = GAPS["chain"].copy()
         expected = BlockPairs(basis_gates=["u", "cx"])(qc)
         original = bp._axis_maps
@@ -530,7 +530,7 @@ class TestResynthesizeBlockPairs(QiskitTestCase):
 
     @data("_classify", "_improve", "_write_back", "cleanup")
     def test_exception_releases_caches(self, stage):
-        """Failures during search or write-back release retained circuit data."""
+        """Test that failures during search or write-back release retained circuit data."""
         pass_ = BlockPairs(basis_gates=["u", "cx"])
         qc = GAPS["chain"].copy()
         if stage == "_write_back":
@@ -559,7 +559,6 @@ class TestResynthesizeBlockPairs(QiskitTestCase):
 
     def test_tilted_start(self):
         """Test that a preserved axis outside X, Y and Z still permits a rewrite."""
-        # The gap preserves one Pauli axis outside X, Y and Z at its start.
         lam2, theta, lam1 = 0.37, 0.81, -1.2
         y, z = lib.YGate().to_matrix(), lib.ZGate().to_matrix()
         before = lib.RZGate(-lam2).to_matrix() @ y @ lib.RZGate(lam2).to_matrix()
@@ -577,8 +576,8 @@ class TestResynthesizeBlockPairs(QiskitTestCase):
 
     def test_removed_run(self):
         """Test that a nonidentity run removed on the copy still blocks crossing its qubits."""
-        # ConsolidateBlocks removes RXX (infidelity 5e-14) only from its copy; the original
-        # rotation must still block crossing because it exceeds the entrywise identity tolerance.
+        # ConsolidateBlocks removes RXX (infidelity 5e-14) only from its copy. Recovering
+        # the rotation prevents CZ cancellation because moving Z exceeds _COMMUTE_ATOL.
         witness = (("cz", (0, 1)), ("rxx", (0, 2), -5e-7), ("cz", (0, 1)))
         qc = build(witness, 3)
         self.assertEqual(self.pass_(qc), qc)
@@ -591,10 +590,9 @@ class TestResynthesizeBlockPairs(QiskitTestCase):
     @data((None, True), (1e-12, False), (2e-15, True))
     @unpack
     def test_removed_run_boundary(self, angle, rewritten):
-        """Test that crossing removed runs respects the entrywise identity tolerance."""
-        # ConsolidateBlocks removes the cancelling CX pair or RXX(angle) from its copy.
-        # For these small angles, RXX differs from identity by about angle / 2 per entry,
-        # distinguishing a harmless removal from one that must stop the search.
+        """Test that recovered gap rotations are checked against _COMMUTE_ATOL."""
+        # Recover the cancelling CX pair or RXX(angle) removed from the consolidation copy.
+        # The larger rotation fails the Z-axis transport check; the tiny rotation passes.
         gap = (C02, C02) if angle is None else (("rxx", (0, 2), angle),)
         qc = build((("cz", (0, 1)), *gap, ("cz", (0, 1))), 3)
         out = self.pass_(qc)
@@ -605,7 +603,7 @@ class TestResynthesizeBlockPairs(QiskitTestCase):
         np.testing.assert_allclose(Operator(out).data, Operator(qc).data, rtol=0, atol=1e-9)
 
     def test_collection_shallow_copy(self):
-        """Scratch consolidation preserves original node IDs, operations and bodies."""
+        """Test that scratch consolidation preserves original node IDs, operations and bodies."""
         qc = GAPS["chain"].copy()
         qc.metadata = {"nested": [1, 2]}
         with qc.if_test((qc.clbits[0], True)):
@@ -623,7 +621,7 @@ class TestResynthesizeBlockPairs(QiskitTestCase):
                 self.assertEqual(dag.node(node_id)._node_id, node_id)
 
     def test_unread_pair_without_supported_runs(self):
-        """An unread pair with a retained unitary has no supported-run lookup."""
+        """Test that an unsupported pair with an identity unitary permits another pair's rewrite."""
         qc = QuantumCircuit(5)
         qc.unitary(np.eye(4), [3, 4])
         custom = Gate("custom", 2, [])
@@ -636,7 +634,7 @@ class TestResynthesizeBlockPairs(QiskitTestCase):
         self.assertNotIn("swap", out.count_ops())
 
     def test_custom_gate_named_unitary(self):
-        """A custom gate named unitary stays opaque beside a rewriteable pair."""
+        """Test that a custom gate named unitary stays opaque beside a pair that can improve."""
         qc = build(PAIR, 5)
         custom = Gate("unitary", 2, [])
         qc.append(custom, [3, 4])
