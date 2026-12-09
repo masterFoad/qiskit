@@ -633,11 +633,17 @@ fn map_free_qubits(
     free_physical.par_sort_by(|a, b| {
         let score_a = normalize(avg_error_map.error_map.get(&[*a, *a]));
         let score_b = normalize(avg_error_map.error_map.get(&[*b, *b]));
-        score_a.partial_cmp(&score_b).expect("NaNs treated as zero")
+        // Hash-map removal can permute the free set; equal errors need a physical tie-break.
+        score_a
+            .partial_cmp(&score_b)
+            .expect("NaNs treated as zero")
+            .then_with(|| a.index().cmp(&b.index()))
     });
 
     let mut uncoupled_virtual = interactions.uncoupled.into_iter().collect::<Vec<_>>();
-    uncoupled_virtual.par_sort_by_key(|(_, interactions)| *interactions);
+    // Reverse below gives the most-used virtuals first, then increasing virtual index.
+    uncoupled_virtual
+        .par_sort_by_key(|(qubit, interactions)| (*interactions, std::cmp::Reverse(qubit.index())));
     partial_layout.extend(
         uncoupled_virtual
             .into_iter()

@@ -46,6 +46,8 @@ class PassManagerConfig:
         init_method: str | None = None,
         optimization_method: str | None = None,
         qubits_initially_zero: bool = True,
+        enable_toffoli_phase_pairs: bool = True,
+        enable_toffoli_initial_zero: bool = False,
     ):
         """Initialize a PassManagerConfig object
 
@@ -92,6 +94,13 @@ class PassManagerConfig:
                 to use.
             qubits_initially_zero: Indicates whether the input circuit is
                 zero-initialized.
+            enable_toffoli_phase_pairs: Allow exact relative-phase Toffoli pairs in the
+                default init stage at levels 2 and 3 when the target supports translation.
+            enable_toffoli_initial_zero: Opt in to controlled-gate folding from the initial
+                zero state in the default init stage at levels 2 and 3. Requires
+                ``qubits_initially_zero=True``. This preserves the output state from
+                the all-zero state, including phase, but can change the circuit unitary.
+                Folding requires a CCX candidate.
         """
         self.initial_layout = initial_layout
         self.basis_gates = basis_gates
@@ -111,6 +120,8 @@ class PassManagerConfig:
         self.target = target
         self.hls_config = hls_config
         self.qubits_initially_zero = qubits_initially_zero
+        self.enable_toffoli_phase_pairs = enable_toffoli_phase_pairs
+        self.enable_toffoli_initial_zero = enable_toffoli_initial_zero
 
     @classmethod
     def from_backend(cls, backend, _skip_target=False, **pass_manager_options):

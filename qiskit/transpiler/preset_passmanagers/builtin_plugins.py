@@ -43,6 +43,8 @@ from qiskit.transpiler.passes import Collect1qRuns
 from qiskit.transpiler.passes import Collect2qBlocks
 from qiskit.transpiler.passes import GateDirection
 from qiskit.transpiler.preset_passmanagers import common
+
+from qiskit.transpiler.preset_passmanagers._ccx_pair_optimization import OptimizeToffoliPairs
 from qiskit.transpiler.preset_passmanagers.plugin import (
     PassManagerStagePlugin,
     PassManagerStagePluginManager,
@@ -139,7 +141,19 @@ class DefaultInitPassManager(PassManagerStagePlugin):
             )
 
         elif optimization_level in {2, 3}:
-            init = common.generate_unroll_3q(
+            init = PassManager(
+                [
+                    OptimizeToffoliPairs(
+                        target=pass_manager_config.target,
+                        basis_gates=pass_manager_config.basis_gates,
+                        hls_config=pass_manager_config.hls_config,
+                        relative_phase=pass_manager_config.enable_toffoli_phase_pairs,
+                        qubits_initially_zero=pass_manager_config.qubits_initially_zero,
+                        initial_zero=pass_manager_config.enable_toffoli_initial_zero,
+                    )
+                ]
+            )
+            unroll = common.generate_unroll_3q(
                 pass_manager_config.target,
                 pass_manager_config.basis_gates,
                 pass_manager_config.approximation_degree,
@@ -150,6 +164,7 @@ class DefaultInitPassManager(PassManagerStagePlugin):
                 optimization_metric,
                 optimization_level,
             )
+            init += unroll
             if pass_manager_config.routing_method != "none":
                 init.append(ElidePermutations())
             init.append(

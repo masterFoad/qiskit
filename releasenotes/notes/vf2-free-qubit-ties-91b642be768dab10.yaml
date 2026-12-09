@@ -1,0 +1,9 @@
+---
+fixes:
+  - |
+    :class:`.VF2Layout` and :class:`.VF2PostLayout` now assign isolated and idle
+    qubits deterministically when physical qubits have equal average error.
+    Equal physical errors are resolved by increasing physical qubit index,
+    and equally used isolated virtual qubits by increasing virtual qubit index.
+    This prevents repeat compilations from changing reset, barrier and measurement
+    wire assignments after optimizations expose isolated or idle qubits.

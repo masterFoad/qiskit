@@ -1,0 +1,44 @@
+---
+features_transpiler:
+  - |
+    The default init stage of the preset pass manager at optimization levels 2
+    and 3 now optimizes closed-control Toffoli (:class:`.CCXGate`) pairs across
+    commuting gates. It cancels exact pairs or replaces them with relative-phase
+    Toffoli gates (:class:`.RCCXGate`) exactly, including global phase.
+    Exact Boolean checks can also replace a phase-free pair with a single CX
+    when its full intervening action permits this reduction.
+    Relative-phase replacement requires nonempty supported operation names,
+    supplied through either :class:`.Target` or ``basis_gates``, without native
+    CCX support. Equivalent basis constraints give the same eligibility.
+    Values established by reset can also simplify controlled gates in circuits
+    containing a Toffoli candidate. Circuits without Toffoli gates are unchanged.
+    Initial-zero folding is separately opt-in through lower-level
+    :class:`.PassManagerConfig` construction with
+    ``enable_toffoli_initial_zero=True`` and ``qubits_initially_zero=True``.
+    After cancelling redundant Hadamards, it propagates computational-basis
+    values from zero and preserves the output state from :math:`|0\rangle`,
+    including global phase. It can change the circuit unitary on other inputs.
+    Lower-level :class:`.PassManagerConfig` construction can disable relative-phase
+    replacement with ``enable_toffoli_phase_pairs=False``.
+
+    With nonempty target operation names or ``basis_gates``, eligible cached definitions
+    containing CCX are expanded before :class:`.HighLevelSynthesis` when an exact
+    rewrite is accepted. Native gates
+    and operations with session equivalences or synthesis plugins retain their
+    synthesis behavior. Lazy custom definitions and control-flow bodies are not
+    expanded. Barriers delimit optimization in DAG topological order, and custom
+    init stage plugins retain control of their transformations.
+    Pair search has a work budget proportional to circuit size and a bounded
+    Boolean cone. Exact inverse cancellation and the ordinary synthesis pipeline
+    run independently of this search budget. Pair searches can increase compilation
+    time for circuits containing Toffoli gates.
+upgrade_transpiler:
+  - |
+    Initial-zero Toffoli folding is disabled by default. The existing
+    ``qubits_initially_zero`` option retains its meaning and does not activate
+    this state-only optimization. To enable it in the default O2/O3 init stage,
+    set ``enable_toffoli_initial_zero=True`` in :class:`.PassManagerConfig`
+    together with ``qubits_initially_zero=True``. Use this only when the output
+    state from zero, including phase, is the required contract; the circuit's
+    unitary on arbitrary inputs can change. Exact Boolean CX corrections remain
+    enabled by default.
