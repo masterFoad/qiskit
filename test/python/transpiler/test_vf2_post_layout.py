@@ -343,6 +343,31 @@ class TestVF2PostLayout(QiskitTestCase):
         }
         self.assertEqual(unallocated, set())
 
+    def test_equal_error_free_qubits_have_canonical_assignments(self):
+        """Equal-error isolated and idle wires use stable virtual and physical ties."""
+        circuit = QuantumCircuit(8)
+        circuit.cx(0, 1)
+        circuit.x(2)
+        circuit.x(3)
+        circuit.x(4)
+        circuit.x(4)
+        target = Target(num_qubits=8)
+        target.add_instruction(
+            lib.XGate(),
+            {(q,): InstructionProperties(error=0.0) for q in range(8)},
+        )
+        target.add_instruction(
+            lib.CXGate(),
+            {(0, 1): InstructionProperties(error=0.1), (3, 5): InstructionProperties(error=0.001)},
+        )
+        expected = [3, 5, 1, 2, 0, 4, 6, 7]
+        for repeat in range(32):
+            property_set = {}
+            pass_ = VF2PostLayout(target=target, seed=11, strict_direction=False)
+            pass_(circuit, property_set=property_set)
+            with self.subTest(repeat=repeat):
+                self.assertEqual([property_set["post_layout"][q] for q in circuit.qubits], expected)
+
     @ddt.data(-1, 12)
     def test_complete_layout_with_one_uncoupled_qubit(self, seed):
         """Test that a single uncoupled qubit is handled correctly.
