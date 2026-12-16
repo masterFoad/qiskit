@@ -23,6 +23,7 @@ from .commutative_optimization import CommutativeOptimization
 from .commutative_inverse_cancellation import CommutativeInverseCancellation
 from .optimize_1q_commutation import Optimize1qGatesSimpleCommutation
 from .optimize_swap_before_measure import OptimizeSwapBeforeMeasure
+from .propagate_reset_values import PropagateResetValues
 from .remove_reset_in_zero_state import RemoveResetInZeroState
 from .remove_final_reset import RemoveFinalReset
 from .remove_diagonal_gates_before_measure import RemoveDiagonalGatesBeforeMeasure
@@ -73,6 +74,7 @@ __all__ = [
     "OptimizeCliffordT",
     "OptimizeCliffords",
     "OptimizeSwapBeforeMeasure",
+    "PropagateResetValues",
     "RemoveDiagonalGatesBeforeMeasure",
     "RemoveFinalReset",
     "RemoveIdentityEquivalent",

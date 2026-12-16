@@ -1,0 +1,8 @@
+---
+features_transpiler:
+  - |
+    The new :class:`~.PropagateResetValues` pass uses explicit resets to
+    simplify CX and CCX gates. It removes gates with a control known to be
+    zero and drops controls known to be one. To use it before decomposition,
+    append it to the ``pre_init`` stage of your pass manager. The preset pass
+    managers remain unchanged at all optimization levels.
