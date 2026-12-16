@@ -1,6 +1,7 @@
 # This code is part of Qiskit.
 #
 # (C) Copyright IBM 2026.
+# Modified to skip gates disabled by an explicit reset.
 #
 # This code is licensed under the Apache License, Version 2.0. You may
 # obtain a copy of this license in the LICENSE.txt file in the root directory
@@ -18,7 +19,7 @@ from collections import defaultdict
 from functools import cache
 
 from qiskit._accelerate.inverse_cancellation import run_inverse_cancellation_standard_gates
-from qiskit.circuit import QuantumRegister
+from qiskit.circuit import QuantumRegister, Reset
 from qiskit.circuit.equivalence_library import SessionEquivalenceLibrary
 from qiskit.circuit.library import CXGate, RCCXGate
 from qiskit.dagcircuit import DAGCircuit
@@ -78,7 +79,10 @@ class OptimizeToffoliPairs(TransformationPass):
 
          ccx(a, b, t); rz(theta, t); ccx(a, b, t)   ->   rccx(a, b, t); rz(theta, t); rccx(a, b, t)
 
-    Every rewrite preserves the unitary of the circuit exactly, including its global phase.
+    Each pair rewrite preserves the unitary exactly, including its global phase.
+    Before cancellation, a reset also lets the pass remove a standard CX or CCX
+    with a control known to be zero. This preserves the action of the circuit
+    after the reset. Any other use of that qubit ends this inference.
     When a basis is specified, the pass introduces a CX or RCCX gate only if it is in
     the basis or :class:`.BasisTranslator` can translate it using the session equivalences.
 
@@ -172,6 +176,21 @@ class OptimizeToffoliPairs(TransformationPass):
         # Custom gates can also be named "ccx".
         if sum(node.is_standard_gate() for node in dag.named_nodes("ccx")) < 2:
             return dag
+        # Reset establishes zero even on an unknown input. Forget it on any other use.
+        if dag.count_ops(recurse=False).get("reset"):
+            zero = set()
+            for node in list(dag.topological_op_nodes()):
+                if node.name == "reset" and type(node.op) in (Reset, type(Reset())):
+                    zero.add(node.qargs[0])
+                elif (
+                    node.is_standard_gate()
+                    and node.name in ("cx", "ccx")
+                    and not zero.isdisjoint(node.qargs[:-1])
+                ):
+                    dag.remove_op_node(node)
+                else:
+                    zero.difference_update(node.qargs)
+
         run_inverse_cancellation_standard_gates(dag)
 
         nodes = list(dag.topological_op_nodes())
