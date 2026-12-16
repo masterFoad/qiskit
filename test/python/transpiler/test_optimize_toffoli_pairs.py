@@ -1,6 +1,7 @@
 # This code is part of Qiskit.
 #
 # (C) Copyright IBM 2026.
+# Modified to distinguish reset controls from reset targets.
 #
 # This code is licensed under the Apache License, Version 2.0. You may
 # obtain a copy of this license in the LICENSE.txt file in the root directory
@@ -341,7 +342,7 @@ class TestOptimizeToffoliPairs(QiskitTestCase):
             "swap": lambda circuit: circuit.swap(2, 3),
             "open control": lambda circuit: circuit.cx(3, 2, ctrl_state=0),
             "measure": lambda circuit: circuit.measure(0, 0),
-            "reset": lambda circuit: circuit.reset(1),
+            "reset target": lambda circuit: circuit.reset(2),
             "barrier": lambda circuit: circuit.barrier(2),
             "delay": lambda circuit: circuit.delay(10, 0),
             "control flow": control_flow,
@@ -356,6 +357,25 @@ class TestOptimizeToffoliPairs(QiskitTestCase):
                 operation(circuit)
                 circuit.ccx(0, 1, 2)
                 self.assert_unchanged(circuit)
+
+    def test_reset_control(self):
+        """A reset disables only the gates controlled by its known zero."""
+        circuit = QuantumCircuit(4)
+        circuit.ccx(0, 1, 2)
+        circuit.reset(1)
+        expected = circuit.copy()
+        circuit.cx(1, 3)
+        circuit.ccx(0, 1, 2)
+        self.assertEqual(OptimizeToffoliPairs()(circuit), expected)
+
+    def test_reset_control_changed(self):
+        """An intervening operation ends the zero inference."""
+        circuit = QuantumCircuit(3)
+        circuit.ccx(0, 1, 2)
+        circuit.reset(1)
+        circuit.h(1)
+        circuit.ccx(0, 1, 2)
+        self.assert_unchanged(circuit)
 
     def test_other_operation_in_proof(self):
         """A proof fails if it needs an operation it cannot handle on another qubit."""
