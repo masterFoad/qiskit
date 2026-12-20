@@ -369,3 +369,34 @@ pub mod optimize_toffoli_pairs_mod {
     #[pymodule_export]
     use super::py_run_optimize_toffoli_pairs;
 }
+
+#[cfg(test)]
+mod tests {
+    use super::{Action, Replacement, Rule, compare};
+    use qiskit_circuit::Qubit;
+    use smallvec::smallvec;
+
+    const PAIR: [Qubit; 3] = [Qubit(0), Qubit(1), Qubit(2)];
+
+    #[test]
+    fn test_permutation_must_match_across_batches() {
+        // The first 64 inputs permit removal. The next 64 require a CX from qubit 1.
+        let actions = [Action::Flip(smallvec![6, 0])];
+        assert!(compare(&actions, 7, PAIR, Rule::Permutation).is_none());
+    }
+
+    #[test]
+    fn test_second_batch_restricts_rccx_control_order() {
+        // The target flips only when qubit 6 is one and qubit 1 is zero.
+        // Only qubit 1 can be the first RCCX control in both batches.
+        let actions = [
+            Action::Flip(smallvec![1]),
+            Action::Flip(smallvec![6, 1, 2]),
+            Action::Flip(smallvec![1]),
+        ];
+        assert!(matches!(
+            compare(&actions, 7, PAIR, Rule::RelativePhase),
+            Some(Replacement::Rccx([Qubit(1), Qubit(0), Qubit(2)]))
+        ));
+    }
+}
