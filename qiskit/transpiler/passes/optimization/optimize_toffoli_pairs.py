@@ -23,13 +23,13 @@ from qiskit.transpiler.target import Target
 class OptimizeToffoliPairs(TransformationPass):
     """Optimization of Toffoli pairs with the same controls and target.
 
-    The pass checks pairs separated by X, CX, CCX, or diagonal gates.
-    It can cancel a pair or replace it with one :class:`.CXGate` or two
+    The pass checks intervening X, CX, CCX, RCCX, and diagonal gates.
+    It can remove a pair or replace it with one :class:`.CXGate` or two
     :class:`.RCCXGate` instances whose relative phases cancel.
     It preserves global phase and skips control-flow bodies.
 
     Run this pass before Toffoli decomposition, for example in ``pre_init``.
-    Check that your pipeline can translate the replacement gates.
+    Your pipeline must support or translate the replacement gates.
     """
 
     def __init__(
@@ -46,8 +46,8 @@ class OptimizeToffoliPairs(TransformationPass):
             basis_gates: Skip the RCCX rule if the basis includes ``ccx``.
             target: Use the target's operation names in place of ``basis_gates``.
             max_gap: Limit on operations visited per pair and rule.
-            max_candidates: Maximum number of earlier unmatched Toffoli gates
-                to try per rule, nearest first.
+            max_candidates: Number of recent unmatched Toffoli gates to keep
+                per rule for each choice of controls and target.
             max_qubits: Limit on tracked qubits per pair and rule, including the
                 Toffoli qubits. Each extra qubit doubles the truth table.
 

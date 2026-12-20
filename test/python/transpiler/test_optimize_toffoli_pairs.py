@@ -595,6 +595,26 @@ class TestOptimizeToffoliPairs(QiskitTestCase):
         expected.ccx(0, 1, 2)
         self.assert_rewritten(circuit, expected)
 
+    @data(False, True)
+    def test_pairs_end_in_same_layer(self, inner_first):
+        """Test that the order of parallel CCX gates does not hide a cancellation."""
+        outer = (0, 1, 2)
+        inner = (3, 4, 5)
+        circuit = QuantumCircuit(6)
+        circuit.ccx(*outer)
+        circuit.cx(3, 2)
+        circuit.h(3)
+        circuit.ccx(*inner)
+        circuit.cx(4, 2)
+        for qubits in ((inner, outer) if inner_first else (outer, inner)):
+            circuit.ccx(*qubits)
+
+        expected = QuantumCircuit(6)
+        expected.cx(3, 2)
+        expected.h(3)
+        expected.cx(4, 2)
+        self.assert_rewritten(circuit, expected)
+
     def test_cancellation_invalidates_overlapping_rccx_match(self):
         """Test that the RCCX rule sees the effect of a later cancellation."""
         circuit = QuantumCircuit(4)
