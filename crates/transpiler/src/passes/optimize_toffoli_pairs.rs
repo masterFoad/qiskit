@@ -10,9 +10,14 @@
 // copyright notice, and modified files need to carry a notice indicating
 // that they have been altered from the originals.
 
-use std::collections::{BTreeMap, VecDeque};
+//! Optimization of Toffoli pairs with the same controls and target.
+//!
+//! The search records replacements without changing the DAG. Later matches
+//! see those replacements as they follow the wires between two CCX gates.
 
-use hashbrown::HashMap;
+use std::collections::{BTreeSet, VecDeque};
+
+use hashbrown::{HashMap, HashSet};
 use pyo3::prelude::*;
 use rustworkx_core::petgraph::Outgoing;
 use rustworkx_core::petgraph::stable_graph::NodeIndex;
@@ -22,8 +27,8 @@ use smallvec::SmallVec;
 use qiskit_circuit::dag_circuit::{DAGCircuit, DAGError, NodeType, PyDAGCircuit, Wire};
 use qiskit_circuit::operations::StandardGate;
 use qiskit_circuit::packed_instruction::PackedInstruction;
-use qiskit_circuit::{BlocksMode, Qubit, VarsMode};
-use qiskit_util::IndexSet;
+use qiskit_circuit::{BlockMapper, BlocksMode, Qubit, VarsMode};
+use qiskit_util::{IndexMap, IndexSet};
 
 use super::common::DIAGONAL_GATES;
 
@@ -50,103 +55,117 @@ enum Rule {
     RelativePhase,
 }
 
-/// State shared by all candidate pairs in the DAG.
 struct Search<'a> {
     dag: &'a DAGCircuit,
     depth: Vec<usize>,
-    replacements: HashMap<NodeIndex, Replacement>,
+    replacements: IndexMap<NodeIndex, Replacement>,
     max_gap: usize,
     max_qubits: usize,
+    max_candidates: usize,
 }
 
-/// State for the walk between two candidate CCX gates.
+/// Unmatched CCX gates keyed by their sorted controls and target.
+type Candidates = HashMap<[Qubit; 3], VecDeque<NodeIndex>>;
+
+/// Operations between two CCX gates that can affect the match.
 struct Gap {
     pair_qubits: [Qubit; 3],
     rule: Rule,
+    /// Indices 0 and 1 are the controls. Index 2 is the target.
     tracked: IndexSet<Qubit>,
     actions: Vec<Action>,
-    pending: BTreeMap<(usize, NodeIndex), Visit>,
-    remaining_visits: usize,
+    /// Wires that depend on an operation postponed until after the pair.
+    postponed: HashSet<Qubit>,
 }
 
-/// How the walk treats a node in the gap.
-enum Visit {
-    /// Record the gate and follow the tracked qubits.
-    TrackQubits,
-    /// Run the gate after the pair, and check that no path from it reaches the second CCX.
-    CheckDependency,
-}
-
-/// A step of the basis-state comparison. Qubits are indices into [`Gap::tracked`].
+/// A step in the truth table comparison. Qubits index [`Gap::tracked`].
 enum Action {
     /// An X on the last qubit, controlled on the others.
     Flip(SmallVec<[usize; 3]>),
-    /// A diagonal gate on a qubit. The qubit must have the same value with and without the pair.
+    /// Check that a diagonal gate sees the same bit with and without the pair.
     CheckPhase(usize),
 }
 
+impl Action {
+    fn commutes_with_ccx(&self) -> bool {
+        // The CCX commutes with gates that preserve its controls and never read its target.
+        match self {
+            Self::CheckPhase(q) => *q != 2,
+            Self::Flip(qubits) => {
+                let (&target, controls) = qubits.split_last().expect("a flip has a target");
+                target >= 2 && !controls.contains(&2)
+            }
+        }
+    }
+}
+
 impl Search<'_> {
-    /// Record operation depths and collect CCX gates in layer order.
-    fn collect_toffolis(&mut self) -> Vec<(NodeIndex, [Qubit; 3])> {
-        let mut toffolis = Vec::new();
+    fn run(mut self, use_rccx: bool) -> IndexMap<NodeIndex, Replacement> {
+        let mut candidates = Candidates::new();
+        let mut deferred = Vec::new();
         for (depth, layer) in self.dag.multigraph_layers().enumerate() {
             for node in layer {
                 let NodeType::Operation(inst) = &self.dag[node] else {
                     continue;
                 };
                 self.depth[node.index()] = depth;
-                if inst.op.try_standard_gate() == Some(StandardGate::CCX) {
-                    let &[a, b, target] = self.dag.get_qargs(inst.qubits) else {
-                        unreachable!("a CCX gate has three qubits")
-                    };
-                    // The two controls are interchangeable on a CCX.
-                    toffolis.push((node, [a.min(b), a.max(b), target]));
+                if inst.op.try_standard_gate() != Some(StandardGate::CCX) {
+                    continue;
+                }
+                let &[a, b, target] = self.dag.get_qargs(inst.qubits) else {
+                    unreachable!("a CCX gate has three qubits")
+                };
+                let key = [a.min(b), a.max(b), target];
+                self.match_endpoint(&mut candidates, node, key, Rule::Permutation);
+                if use_rccx && !self.replacements.contains_key(&node) {
+                    deferred.push((node, key));
                 }
             }
         }
-        toffolis
-    }
 
-    /// Group CCX gates by their controls and target, and try the nearest candidates first.
-    fn find_pairs(
-        &mut self,
-        toffolis: &[(NodeIndex, [Qubit; 3])],
-        rule: Rule,
-        max_candidates: usize,
-    ) {
-        let mut unmatched = HashMap::<[Qubit; 3], VecDeque<NodeIndex>>::new();
-        'nodes: for &(second, qubits) in toffolis {
-            if self.replacements.contains_key(&second) {
-                continue;
+        // A later cancellation can invalidate an overlapping RCCX match.
+        candidates.clear();
+        for (node, key) in deferred {
+            if !self.replacements.contains_key(&node) {
+                self.match_endpoint(&mut candidates, node, key, Rule::RelativePhase);
             }
-
-            let candidates = unmatched.entry(qubits).or_default();
-            for (index, &first) in candidates.iter().enumerate().rev() {
-                let Some(replacement) = self.match_pair(first, second, qubits, rule) else {
-                    continue;
-                };
-                let first_replacement = match replacement {
-                    Replacement::Rccx(_) => replacement,
-                    Replacement::Remove | Replacement::Cx(_) => Replacement::Remove,
-                };
-                self.replacements.insert(first, first_replacement);
-                self.replacements.insert(second, replacement);
-                candidates.remove(index);
-                continue 'nodes;
-            }
-
-            if candidates.len() == max_candidates {
-                candidates.pop_front();
-            }
-            candidates.push_back(second);
         }
+        self.replacements
     }
 
-    /// Return the replacement for the second CCX if the pair matches the rule.
+    fn match_endpoint(
+        &mut self,
+        candidates: &mut Candidates,
+        second: NodeIndex,
+        qubits: [Qubit; 3],
+        rule: Rule,
+    ) {
+        let end = self.depth[second.index()];
+        let queue = candidates.entry(qubits).or_default();
+        for (index, &first) in queue.iter().enumerate().rev() {
+            let Some(replacement) = self.match_pair(first, end, qubits, rule) else {
+                continue;
+            };
+            let first_replacement = match rule {
+                Rule::Permutation => Replacement::Remove,
+                Rule::RelativePhase => replacement,
+            };
+            self.replacements.insert(first, first_replacement);
+            self.replacements.insert(second, replacement);
+            queue.remove(index);
+            return;
+        }
+        if queue.len() == self.max_candidates {
+            queue.pop_front();
+        }
+        queue.push_back(second);
+    }
+
+    /// Follow dependencies from the first CCX up to the layer of the second.
     fn match_pair(
         &self,
         first: NodeIndex,
-        second: NodeIndex,
+        end: usize,
         qubits: [Qubit; 3],
         rule: Rule,
     ) -> Option<Replacement> {
@@ -155,107 +174,81 @@ impl Search<'_> {
             rule,
             tracked: IndexSet::from_iter(qubits),
             actions: Vec::new(),
-            pending: BTreeMap::new(),
-            remaining_visits: self.max_gap,
+            postponed: HashSet::new(),
         };
-        self.enqueue_successors(first, second, Visit::TrackQubits, &mut gap)?;
-
-        // Layer order ensures that all paths to a node are known before we visit it.
-        while let Some(((_, node), visit)) = gap.pending.pop_first() {
-            gap.remaining_visits -= 1;
-            let next_visit = match visit {
-                Visit::TrackQubits => self.visit_node(node, &mut gap)?,
-                Visit::CheckDependency => Visit::CheckDependency,
+        let mut remaining = self.max_gap;
+        let mut pending = BTreeSet::new();
+        let mut node = first;
+        loop {
+            for edge in self.dag.dag().edges_directed(node, Outgoing) {
+                let next = edge.target();
+                let depth = self.depth[next.index()];
+                if depth >= end {
+                    continue;
+                }
+                // A postponed measurement can feed back through a clbit or variable.
+                if let Wire::Qubit(q) = edge.weight()
+                    && !gap.follows(q)
+                {
+                    continue;
+                }
+                // Paths can merge. Count each operation only once.
+                if pending.insert((depth, next)) {
+                    remaining = remaining.checked_sub(1)?;
+                }
+            }
+            let Some((_, next)) = pending.pop_first() else {
+                break;
             };
+            node = next;
+            gap.visit(self.dag, node, self.replacements.get(&node))?;
             if gap.tracked.len() > self.max_qubits {
                 return None;
             }
-            self.enqueue_successors(node, second, next_visit, &mut gap)?;
         }
         compare(&gap.actions, gap.tracked.len(), qubits, rule)
-    }
-
-    fn enqueue_successors(
-        &self,
-        node: NodeIndex,
-        second: NodeIndex,
-        visit: Visit,
-        gap: &mut Gap,
-    ) -> Option<()> {
-        let end_depth = self.depth[second.index()];
-        for edge in self.dag.dag().edges_directed(node, Outgoing) {
-            let next = edge.target();
-            let depth = self.depth[next.index()];
-            match visit {
-                Visit::TrackQubits => {
-                    let Wire::Qubit(q) = edge.weight() else {
-                        continue;
-                    };
-                    if depth < end_depth && gap.tracked.contains(q) {
-                        gap.pending
-                            .entry((depth, next))
-                            .or_insert(Visit::TrackQubits);
-                    }
-                }
-                Visit::CheckDependency => {
-                    // An unsupported operation can run after the pair only if no path
-                    // leads back to the second CCX, including through classical wires.
-                    if next == second {
-                        return None;
-                    }
-                    if depth < end_depth {
-                        // A dependency on any wire takes precedence over a normal visit.
-                        gap.pending.insert((depth, next), Visit::CheckDependency);
-                    }
-                }
-            }
-            if gap.pending.len() > gap.remaining_visits {
-                return None;
-            }
-        }
-        Some(())
-    }
-
-    /// Record the gate at `node`, or the gate that an earlier match left in its place.
-    fn visit_node(&self, node: NodeIndex, gap: &mut Gap) -> Option<Visit> {
-        if let Some(replacement) = self.replacements.get(&node) {
-            let Some((gate, qargs)) = replacement.gate() else {
-                return Some(Visit::TrackQubits);
-            };
-            // A CX replacement can omit the only control shared with this pair.
-            if !qargs.iter().any(|q| gap.tracked.contains(q)) {
-                return Some(Visit::TrackQubits);
-            }
-            return gap.record_gate(Some(gate), qargs);
-        }
-        let inst = self.dag[node].unwrap_operation();
-        gap.record_gate(inst.op.try_standard_gate(), self.dag.get_qargs(inst.qubits))
-    }
-
-    fn apply_replacements(&self) -> Result<DAGCircuit, DAGError> {
-        self.dag.rebuild_dag_with(
-            |out, inst, node| -> Result<(), DAGError> {
-                let Some(replacement) = self.replacements.get(&node) else {
-                    out.push_back(inst.clone())?;
-                    return Ok(());
-                };
-                if let Some((gate, qargs)) = replacement.gate() {
-                    let qubits = out.insert_qargs(qargs);
-                    out.push_back(PackedInstruction::from_standard_gate(gate, None, qubits))?;
-                }
-                Ok(())
-            },
-            VarsMode::Alike,
-            BlocksMode::Keep,
-        )
     }
 }
 
 impl Gap {
-    /// Record the gate's effect and decide which wires to follow.
-    fn record_gate(&mut self, gate: Option<StandardGate>, qargs: &[Qubit]) -> Option<Visit> {
+    fn follows(&self, q: &Qubit) -> bool {
+        self.tracked.contains(q) || self.postponed.contains(q)
+    }
+
+    fn visit(
+        &mut self,
+        dag: &DAGCircuit,
+        node: NodeIndex,
+        replacement: Option<&Replacement>,
+    ) -> Option<()> {
+        let (gate, qubits) = if let Some(replacement) = replacement {
+            let Some((gate, qubits)) = replacement.gate() else {
+                return Some(());
+            };
+            // A CX replacement can drop the only control shared with this gap.
+            if !qubits.iter().any(|q| self.follows(q)) {
+                return Some(());
+            }
+            (Some(gate), qubits)
+        } else {
+            let inst = dag[node].unwrap_operation();
+            (inst.op.try_standard_gate(), dag.get_qargs(inst.qubits))
+        };
+
+        if !qubits.iter().any(|q| self.postponed.contains(q)) && self.record_gate(gate, qubits) {
+            return Some(());
+        }
+        // Neither a postponed operation nor its dependents can touch the pair.
+        if qubits.iter().any(|q| self.pair_qubits.contains(q)) {
+            return None;
+        }
+        self.postponed.extend(qubits);
+        Some(())
+    }
+
+    fn record_gate(&mut self, gate: Option<StandardGate>, qargs: &[Qubit]) -> bool {
         match gate {
-            Some(StandardGate::I) => return Some(Visit::TrackQubits),
+            Some(StandardGate::I) => return true,
             Some(StandardGate::X | StandardGate::CX | StandardGate::CCX) => (),
             Some(StandardGate::RCCX) if self.rule == Rule::RelativePhase => (),
             Some(gate) if DIAGONAL_GATES.contains(&gate) => {
@@ -263,22 +256,22 @@ impl Gap {
                     let indices = qargs.iter().filter_map(|q| self.tracked.get_index_of(q));
                     self.actions.extend(indices.map(Action::CheckPhase));
                 }
-                return Some(Visit::TrackQubits);
+                return true;
             }
-            _ if qargs.iter().any(|q| self.pair_qubits.contains(q)) => return None,
-            _ => return Some(Visit::CheckDependency),
+            _ => return false,
         }
 
         // A controlled flip commutes with a diagonal operator on its controls.
-        if self.rule == Rule::RelativePhase && !self.tracked.contains(qargs.last()?) {
-            return Some(Visit::TrackQubits);
+        let target = qargs.last().expect("a flip has a target");
+        if self.rule == Rule::RelativePhase && !self.tracked.contains(target) {
+            return true;
         }
         let indices = qargs
             .iter()
             .map(|&q| self.tracked.insert_full(q).0)
             .collect();
         self.actions.push(Action::Flip(indices));
-        Some(Visit::TrackQubits)
+        true
     }
 }
 
@@ -287,53 +280,57 @@ fn apply_flip(state: &mut [u64], qubits: &[usize]) {
     state[target] ^= controls.iter().fold(u64::MAX, |flip, &q| flip & state[q]);
 }
 
-/// Return the target bits that differ with and without the CCX pair.
-/// A change on another qubit or at a phase check rules out both removal and CX.
+/// Compare the circuit with and without the pair. Only the target can differ.
 fn permutation_difference(
     actions: &[Action],
-    state: &mut [u64],
-    paired: &mut [u64],
+    without_pair: &mut [u64],
+    with_pair: &mut [u64],
 ) -> Option<u64> {
-    paired.copy_from_slice(state);
-    paired[2] ^= paired[0] & paired[1];
+    with_pair.copy_from_slice(without_pair);
+    with_pair[2] ^= with_pair[0] & with_pair[1];
     for action in actions {
         match action {
             Action::Flip(qubits) => {
-                apply_flip(state, qubits);
-                apply_flip(paired, qubits);
+                apply_flip(without_pair, qubits);
+                apply_flip(with_pair, qubits);
             }
             // Equal inputs give equal phases, even for symbolic angles.
-            Action::CheckPhase(q) if state[*q] != paired[*q] => return None,
+            Action::CheckPhase(q) if without_pair[*q] != with_pair[*q] => return None,
             Action::CheckPhase(_) => (),
         }
     }
-    paired[2] ^= paired[0] & paired[1];
+    with_pair[2] ^= with_pair[0] & with_pair[1];
 
-    if state[..2] != paired[..2] || state[3..] != paired[3..] {
+    if without_pair[..2] != with_pair[..2] || without_pair[3..] != with_pair[3..] {
         return None;
     }
-    Some(state[2] ^ paired[2])
+    Some(without_pair[2] ^ with_pair[2])
 }
 
-/// Return the replacement that works for every basis state, checking 64 states at a time.
+// Bit j of INPUTS[i] is the value of qubit i for input j.
+const INPUTS: [u64; 6] = [
+    0xaaaa_aaaa_aaaa_aaaa,
+    0xcccc_cccc_cccc_cccc,
+    0xf0f0_f0f0_f0f0_f0f0,
+    0xff00_ff00_ff00_ff00,
+    0xffff_0000_ffff_0000,
+    0xffff_ffff_0000_0000,
+];
+
+/// Find a replacement for the second CCX that works for every basis state.
 fn compare(
     actions: &[Action],
     width: usize,
     [a, b, target]: [Qubit; 3],
     rule: Rule,
 ) -> Option<Replacement> {
-    // Each bit represents one input. The first three words are the CCX controls and target.
-    const INPUTS: [u64; 6] = [
-        0xaaaa_aaaa_aaaa_aaaa,
-        0xcccc_cccc_cccc_cccc,
-        0xf0f0_f0f0_f0f0_f0f0,
-        0xff00_ff00_ff00_ff00,
-        0xffff_0000_ffff_0000,
-        0xffff_ffff_0000_0000,
-    ];
+    if rule == Rule::Permutation && actions.iter().all(Action::commutes_with_ccx) {
+        return Some(Replacement::Remove);
+    }
+
     let num_states = 1usize.checked_shl(width as u32)?;
-    let mut state = vec![0; width];
-    let mut paired = vec![0; width];
+    let mut state = SmallVec::<[u64; 16]>::from_elem(0, width);
+    let mut paired = SmallVec::<[u64; 16]>::from_elem(0, width);
     let mut can_remove = rule == Rule::Permutation;
     let mut valid_controls = [true, true];
 
@@ -372,7 +369,7 @@ fn compare(
                 }
             }
         }
-        if !can_remove && !valid_controls[0] && !valid_controls[1] {
+        if !can_remove && valid_controls == [false, false] {
             return None;
         }
     }
@@ -401,25 +398,47 @@ pub fn run_optimize_toffoli_pairs(
     {
         return Ok(());
     }
-    let mut search = Search {
+    let search = Search {
         dag,
-        // Output nodes lie beyond every operation, including on wires that end early.
+        // Unvisited nodes and wire outputs lie beyond the current gap.
         depth: vec![usize::MAX; dag.dag().node_bound()],
-        replacements: HashMap::new(),
+        replacements: IndexMap::default(),
         max_gap,
         max_qubits,
+        max_candidates,
     };
-    let toffolis = search.collect_toffolis();
-
-    // A relative-phase replacement can prevent a later cancellation.
-    search.find_pairs(&toffolis, Rule::Permutation, max_candidates);
-    if use_rccx {
-        search.find_pairs(&toffolis, Rule::RelativePhase, max_candidates);
+    let replacements = search.run(use_rccx);
+    if replacements
+        .values()
+        .all(|r| matches!(r, Replacement::Remove))
+    {
+        for node in replacements.into_keys() {
+            dag.remove_op_node(node);
+        }
+        return Ok(());
     }
 
-    if !search.replacements.is_empty() {
-        *dag = search.apply_replacements()?;
-    }
+    // CX can drop a control and RCCX can swap the controls.
+    let mut blocks = BlockMapper::new();
+    *dag = dag.rebuild_dag_with(
+        |out, inst, node| -> Result<(), DAGError> {
+            let Some(replacement) = replacements.get(&node) else {
+                let inst =
+                    blocks.map_instruction(inst, |id| out.add_block(dag.blocks()[id].clone()));
+                out.push_back(inst)?;
+                return Ok(());
+            };
+            if let Some((gate, qargs)) = replacement.gate() {
+                let qubits = out.insert_qargs(qargs);
+                let mut new_inst = PackedInstruction::from_standard_gate(gate, None, qubits);
+                new_inst.label = inst.label.clone();
+                out.push_back(new_inst)?;
+            }
+            Ok(())
+        },
+        VarsMode::Alike,
+        BlocksMode::Drop,
+    )?;
     Ok(())
 }
 
@@ -463,6 +482,13 @@ mod tests {
         // The first 64 inputs permit removal. The next 64 require a CX from qubit 1.
         let actions = [Action::Flip(smallvec![6, 0])];
         assert!(compare(&actions, 7, PAIR, Rule::Permutation).is_none());
+    }
+
+    #[test]
+    fn test_skip_unrepresentable_table() {
+        // Flipping a control would normally reduce the pair to a CX.
+        let actions = [Action::Flip(smallvec![0])];
+        assert!(compare(&actions, usize::BITS as usize, PAIR, Rule::Permutation).is_none());
     }
 
     #[test]

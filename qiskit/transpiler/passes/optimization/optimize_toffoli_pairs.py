@@ -21,27 +21,15 @@ from qiskit.transpiler.target import Target
 
 
 class OptimizeToffoliPairs(TransformationPass):
-    """An optimization for Toffoli pairs with the same controls and target.
+    """Optimization of Toffoli pairs with the same controls and target.
 
-    The pass checks whether it can remove both gates or replace the pair with a
-    single CX gate after the intervening X, CX, CCX, and diagonal gates.
-    It can also replace both with relative-phase Toffoli gates (:class:`.RCCXGate`)
-    when their phases cancel, for example around a diagonal gate on the target.
-    All three rules preserve global phase. The pass skips control-flow bodies.
+    The pass checks pairs separated by X, CX, CCX, or diagonal gates.
+    It can cancel a pair or replace it with one :class:`.CXGate` or two
+    :class:`.RCCXGate` instances whose relative phases cancel.
+    It preserves global phase and skips control-flow bodies.
 
-    Run this pass before you decompose Toffoli gates. Check that your pipeline can
-    translate the replacement gates. For example, add the pass to the ``pre_init``
-    stage of a preset pass manager.
-
-    .. code-block:: python
-
-        from qiskit.transpiler import PassManager, generate_preset_pass_manager
-        from qiskit.transpiler.passes import OptimizeToffoliPairs
-
-        pm = generate_preset_pass_manager(optimization_level=2, basis_gates=["cx", "h", "t", "tdg"])
-        if pm.pre_init is None:
-            pm.pre_init = PassManager()
-        pm.pre_init.append(OptimizeToffoliPairs())
+    Run this pass before Toffoli decomposition, for example in ``pre_init``.
+    Check that your pipeline can translate the replacement gates.
     """
 
     def __init__(
@@ -55,34 +43,31 @@ class OptimizeToffoliPairs(TransformationPass):
     ):
         """
         Args:
-            basis_gates: The names of the basis gates. If the basis includes ``ccx``,
-                the pass skips the relative-phase rule.
+            basis_gates: Skip the RCCX rule if the basis includes ``ccx``.
             target: Use the target's operation names in place of ``basis_gates``.
-            max_gap: Maximum number of operations to visit for each candidate pair and rule.
-            max_candidates: Maximum number of earlier unmatched Toffoli gates to try
-                for each pair of controls and target.
-            max_qubits: Maximum number of qubits to track for each candidate pair and
-                rule, including the Toffoli qubits. The comparison cost is exponential
-                in this number.
+            max_gap: Limit on operations visited per pair and rule.
+            max_candidates: Maximum number of earlier unmatched Toffoli gates
+                to try per rule, nearest first.
+            max_qubits: Limit on tracked qubits per pair and rule, including the
+                Toffoli qubits. Each extra qubit doubles the truth table.
 
         Raises:
-            ValueError: A search limit is negative.
+            ValueError: If a search limit is negative.
         """
         super().__init__()
-        if min(max_gap, max_candidates, max_qubits) < 0:
-            raise ValueError(
-                f"Expected nonnegative limits. Got {max_gap=}, {max_candidates=}, {max_qubits=}."
-            )
+        self._limits = {
+            "max_gap": max_gap,
+            "max_candidates": max_candidates,
+            "max_qubits": max_qubits,
+        }
+        for name, value in self._limits.items():
+            if value < 0:
+                raise ValueError(f"Expected a nonnegative {name}, got {value}.")
         if target is not None:
             basis_gates = target.operation_names
         self._use_rccx = "ccx" not in (basis_gates or ())
-        self._max_gap = max_gap
-        self._max_candidates = max_candidates
-        self._max_qubits = max_qubits
 
     def run(self, dag: DAGCircuit) -> DAGCircuit:
         """Optimize Toffoli pairs in ``dag``."""
-        optimize_toffoli_pairs(
-            dag, self._use_rccx, self._max_gap, self._max_candidates, self._max_qubits
-        )
+        optimize_toffoli_pairs(dag, self._use_rccx, **self._limits)
         return dag

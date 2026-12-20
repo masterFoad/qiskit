@@ -12,16 +12,18 @@
 
 """Test the OptimizeToffoliPairs pass."""
 
+import io
 import random
 import unittest
 
 from ddt import data, ddt, unpack
 
-from qiskit import ClassicalRegister, QuantumCircuit, QuantumRegister
+from qiskit import ClassicalRegister, QuantumCircuit, QuantumRegister, qpy
 from qiskit.circuit import Barrier, Delay, Measure, Parameter, Reset
+from qiskit.circuit.classical import expr, types
 from qiskit.circuit.library import CCXGate, CXGate, CZGate, HGate, RCCXGate, SwapGate, TGate, XGate
 from qiskit.converters import circuit_to_dag
-from qiskit.quantum_info import Operator
+from qiskit.quantum_info import Operator, Statevector
 from qiskit.transpiler import PassManager, Target, generate_preset_pass_manager
 from qiskit.transpiler.passes import InverseCancellation, OptimizeToffoliPairs
 from test import QiskitTestCase
@@ -40,8 +42,6 @@ class TestOptimizeToffoliPairs(QiskitTestCase):
     def assert_unchanged(self, circuit, **pass_arguments):
         """Check that the pass returns the circuit as it is."""
         self.assertEqual(OptimizeToffoliPairs(**pass_arguments)(circuit), circuit)
-
-    # Both Toffoli gates are removed.
 
     def test_remove_pair_around_gate_on_target(self):
         """Test that a CX with the same target commutes with the Toffoli pair."""
@@ -150,8 +150,6 @@ class TestOptimizeToffoliPairs(QiskitTestCase):
         manager = PassManager([InverseCancellation(), OptimizeToffoliPairs()])
         self.assertEqual(manager.run(circuit), expected)
 
-    # The pair becomes one CX gate.
-
     @data((0, 1), (1, 0))
     @unpack
     def test_flipped_control_leaves_cx(self, flipped, other):
@@ -165,7 +163,6 @@ class TestOptimizeToffoliPairs(QiskitTestCase):
         expected.x(flipped)
         expected.cx(other, 2)
         self.assert_rewritten(circuit, expected)
-        # The pipeline handles translation of the new CX gate.
         self.assert_rewritten(circuit, expected, basis_gates=["ccx", "x"])
 
     def test_cx_replaces_second_toffoli_gate(self):
@@ -190,8 +187,6 @@ class TestOptimizeToffoliPairs(QiskitTestCase):
         circuit.ccx(0, 1, 2)
         self.assert_unchanged(circuit)
 
-    # Both Toffoli gates become RCCX gates.
-
     def test_rccx_around_diagonal_gate(self):
         """Test the RCCX rewrite around a diagonal gate on the target."""
         circuit = QuantumCircuit(3)
@@ -204,6 +199,22 @@ class TestOptimizeToffoliPairs(QiskitTestCase):
         expected.rz(0.25, 2)
         expected.rccx(0, 1, 2)
         self.assert_rewritten(circuit, expected)
+
+    @data(
+        (TGate(), 2, [("rccx", "compute"), ("rccx", "uncompute")]),
+        (XGate(), 0, [("cx", "uncompute")]),
+    )
+    @unpack
+    def test_replacement_labels(self, gate, qubit, expected):
+        """Test that each replacement keeps the label of its Toffoli gate."""
+        circuit = QuantumCircuit(3)
+        circuit.append(CCXGate(label="compute"), [0, 1, 2])
+        circuit.append(gate, [qubit])
+        circuit.append(CCXGate(label="uncompute"), [1, 0, 2])
+
+        result = OptimizeToffoliPairs()(circuit)
+        replacements = [(inst.name, inst.label) for inst in result.data if inst.name != gate.name]
+        self.assertEqual(replacements, expected)
 
     def test_phase_on_control_that_depends_on_target(self):
         """Test that a phase on a control can prevent cancellation."""
@@ -290,7 +301,7 @@ class TestOptimizeToffoliPairs(QiskitTestCase):
         self.assert_rewritten(circuit, expected)
 
     def test_rccx_around_measurement_on_external_target(self):
-        """Test the RCCX rewrite with a measurement on an external CX target."""
+        """Test that the RCCX rewrite preserves amplitudes for each measurement outcome."""
         circuit = QuantumCircuit(4, 1)
         circuit.ccx(0, 1, 2)
         circuit.cx(2, 3)
@@ -304,7 +315,22 @@ class TestOptimizeToffoliPairs(QiskitTestCase):
         expected.measure(3, 0)
         expected.cx(2, 3)
         expected.rccx(0, 1, 2)
-        self.assertEqual(OptimizeToffoliPairs()(circuit), expected)
+        result = OptimizeToffoliPairs()(circuit)
+        self.assertEqual(result, expected)
+
+        def branch_state(qc, outcome):
+            state = Statevector.from_label("0r++")
+            for inst in qc.data:
+                op = inst.operation
+                if isinstance(op, Measure):
+                    # Keep the branch unnormalized to compare outcome probabilities too.
+                    op = Operator.from_label(outcome)
+                state = state.evolve(op, [qc.find_bit(q).index for q in inst.qubits])
+            return state
+
+        for outcome in ("0", "1"):
+            with self.subTest(outcome=outcome):
+                self.assertEqual(branch_state(result, outcome), branch_state(circuit, outcome))
 
     def test_rccx_around_restored_control(self):
         """Test the RCCX rewrite after a temporary change to a control."""
@@ -398,8 +424,6 @@ class TestOptimizeToffoliPairs(QiskitTestCase):
         expected.rccx(0, 1, 2)
         self.assert_rewritten(circuit, expected, basis_gates=["ccx"], target=target)
 
-    # Pairs that the pass does not rewrite.
-
     @data(
         (HGate(), [2], []),
         (SwapGate(), [2, 3], []),
@@ -437,13 +461,17 @@ class TestOptimizeToffoliPairs(QiskitTestCase):
         circuit.ccx(0, 1, 2)
         self.assert_unchanged(circuit)
 
-    def test_external_measurement_feeds_back(self):
+    @data(False, True)
+    def test_external_measurement_feeds_back(self, through_variable):
         """Test that classical feedback prevents postponement of a measurement."""
-        circuit = QuantumCircuit(5, 1)
+        flag = expr.Var.new("flag", types.Bool())
+        circuit = QuantumCircuit(5, 1, captures=[flag] if through_variable else [])
         circuit.ccx(0, 1, 2)
         circuit.cx(3, 2)
         circuit.measure(3, 0)
-        with circuit.if_test((circuit.clbits[0], True)):
+        if through_variable:
+            circuit.store(flag, circuit.clbits[0])
+        with circuit.if_test(flag if through_variable else (circuit.clbits[0], True)):
             circuit.x(4)
         circuit.cx(4, 2)
         circuit.ccx(0, 1, 2)
@@ -488,14 +516,19 @@ class TestOptimizeToffoliPairs(QiskitTestCase):
         circuit.ccx(0, 1, 2)
         self.assert_unchanged(circuit)
 
-    def test_control_flow_body(self):
+    @data(False, True)
+    def test_control_flow_body(self, flip_control):
         """Test that the pass skips the control-flow body."""
         circuit = QuantumCircuit(4, 1)
         expected = QuantumCircuit(4, 1)
         circuit.ccx(0, 1, 2)
         circuit.cx(3, 2)
-        circuit.ccx(0, 1, 2)
         expected.cx(3, 2)
+        if flip_control:
+            circuit.x(0)
+            expected.x(0)
+            expected.cx(1, 2)
+        circuit.ccx(0, 1, 2)
         for each in (circuit, expected):
             with each.if_test((each.clbits[0], True)):
                 each.h(3)
@@ -505,8 +538,8 @@ class TestOptimizeToffoliPairs(QiskitTestCase):
                 each.ccx(0, 1, 2)
         dag = OptimizeToffoliPairs().run(circuit_to_dag(circuit))
         self.assertEqual(dag, circuit_to_dag(expected))
-
-    # Several pairs.
+        dag.remove_op_node(dag.control_flow_op_nodes()[0])
+        self.assertEqual(dag.num_blocks(), 0)
 
     def test_older_toffoli_gate_is_tried(self):
         """Test that cancellation takes priority over a nearer RCCX match."""
@@ -523,6 +556,32 @@ class TestOptimizeToffoliPairs(QiskitTestCase):
         expected.cx(2, 3)
         self.assert_rewritten(circuit, expected)
 
+    def test_phase_in_middle_toffoli_layer(self):
+        """Test that a longer search includes the phase gate parallel to the middle CCX."""
+        circuit = QuantumCircuit(4)
+        circuit.ccx(0, 1, 2)
+        circuit.cx(2, 3)
+        circuit.ccx(0, 1, 2)
+        circuit.t(3)
+        circuit.cx(2, 3)
+        circuit.ccx(0, 1, 2)
+        self.assert_unchanged(circuit, basis_gates=["ccx"])
+
+    def test_rccx_after_middle_pair_cancels(self):
+        """Test that the outer pair remains available for RCCX with one candidate per rule."""
+        circuit = QuantumCircuit(3)
+        for _ in range(2):
+            circuit.ccx(0, 1, 2)
+            circuit.t(2)
+            circuit.ccx(0, 1, 2)
+
+        expected = QuantumCircuit(3)
+        expected.rccx(0, 1, 2)
+        expected.t(2)
+        expected.t(2)
+        expected.rccx(0, 1, 2)
+        self.assert_rewritten(circuit, expected, max_candidates=1)
+
     def test_later_pair_sees_earlier_rewrite(self):
         """Test that an earlier cancellation exposes another pair."""
         circuit = QuantumCircuit(4)
@@ -535,6 +594,62 @@ class TestOptimizeToffoliPairs(QiskitTestCase):
         expected.ccx(3, 1, 0)
         expected.ccx(0, 1, 2)
         self.assert_rewritten(circuit, expected)
+
+    def test_cancellation_invalidates_overlapping_rccx_match(self):
+        """Test that the RCCX rule sees the effect of a later cancellation."""
+        circuit = QuantumCircuit(4)
+        circuit.ccx(0, 1, 2)
+        circuit.t(2)
+        circuit.ccx(0, 3, 2)
+        circuit.cx(3, 2)
+        circuit.ccx(0, 1, 2)
+        circuit.ccx(0, 3, 2)
+
+        # Without the other CCX pair, the CX can flip the target when qubit 0 is one.
+        expected = QuantumCircuit(4)
+        expected.ccx(0, 1, 2)
+        expected.t(2)
+        expected.cx(3, 2)
+        expected.ccx(0, 1, 2)
+        self.assert_rewritten(circuit, expected)
+
+    def test_inner_cancellation_reduces_tracked_width(self):
+        """Test that a previously too-wide gap can match after an inner cancellation."""
+        circuit = QuantumCircuit(5)
+        circuit.ccx(0, 1, 2)
+        for _ in range(2):
+            circuit.ccx(0, 1, 3)
+            circuit.cx(2, 4)
+            circuit.ccx(0, 1, 2)
+
+        expected = QuantumCircuit(5)
+        expected.cx(2, 4)
+        expected.ccx(0, 1, 2)
+        expected.cx(2, 4)
+        self.assert_rewritten(circuit, expected, max_qubits=4, basis_gates=["ccx"])
+
+    @data(False, True)
+    def test_dependency_after_inner_cancellation(self, feedback):
+        """Test that a removed CCX preserves dependencies only along each wire."""
+        circuit = QuantumCircuit(5)
+        expected = QuantumCircuit(5)
+        circuit.ccx(0, 1, 2)
+        if feedback:
+            expected.ccx(0, 1, 2)
+        for each in (circuit, expected):
+            if feedback:
+                each.cx(2, 3)
+            else:
+                each.cx(3, 2)
+            each.h(3)
+        circuit.ccx(3, 4, 0)
+        circuit.ccx(3, 4, 0)
+        if feedback:
+            circuit.cx(2, 3)
+            expected.cx(2, 3)
+            expected.ccx(0, 1, 2)
+        circuit.ccx(0, 1, 2)
+        self.assert_rewritten(circuit, expected, basis_gates=["ccx"])
 
     def test_matched_toffoli_gate_is_not_reused(self):
         """Test that each Toffoli gate takes part in at most one rewrite."""
@@ -566,25 +681,50 @@ class TestOptimizeToffoliPairs(QiskitTestCase):
         expected.x(0)
         self.assert_rewritten(circuit, expected, max_qubits=3)
 
-    def test_circuit_data_is_kept(self):
-        """Test that a rewrite preserves registers, global phase, metadata, and other operations."""
+    @data(False, True)
+    def test_circuit_data_is_kept(self, flip_control):
+        """Test that removal and CX replacement preserve the rest of the circuit."""
         registers = [QuantumRegister(2, "a"), QuantumRegister(3, "b"), ClassicalRegister(2, "c")]
         circuit = QuantumCircuit(*registers, global_phase=0.5, metadata={"key": "value"})
         circuit.h(4)
+        expected = circuit.copy()
         circuit.ccx(0, 1, 2)
         circuit.cx(3, 2)
+        expected.cx(3, 2)
+        if flip_control:
+            circuit.x(0)
+            expected.x(0)
+            expected.cx(1, 2)
         circuit.ccx(0, 1, 2)
         circuit.measure([2, 4], [0, 1])
-
-        expected = QuantumCircuit(*registers, global_phase=0.5, metadata={"key": "value"})
-        expected.h(4)
-        expected.cx(3, 2)
         expected.measure([2, 4], [0, 1])
         result = OptimizeToffoliPairs()(circuit)
         self.assertEqual(result, expected)
         self.assertEqual(result.metadata, expected.metadata)
 
-    # Limits of the search.
+    def test_captured_variable_qpy_round_trip(self):
+        """Test that a CX rewrite and QPY preserve a captured variable."""
+        flag = expr.Var.new("flag", types.Bool())
+        circuit = QuantumCircuit(4, 1, captures=[flag])
+        expected = circuit.copy_empty_like()
+        circuit.ccx(0, 1, 2)
+        for each in (circuit, expected):
+            each.cx(3, 2)
+            each.measure(3, 0)
+            each.store(flag, each.clbits[0])
+            each.x(2)
+            each.x(0)
+        circuit.ccx(0, 1, 2)
+        expected.cx(1, 2)
+
+        result = OptimizeToffoliPairs()(circuit)
+        self.assertEqual(result, expected)
+        buffer = io.BytesIO()
+        qpy.dump(result, buffer)
+        buffer.seek(0)
+        (loaded,) = qpy.load(buffer)
+        self.assertEqual(loaded, expected)
+        self.assertEqual(list(loaded.iter_captured_vars()), [flag])
 
     @data("max_gap", "max_candidates", "max_qubits")
     def test_negative_limit(self, name):
@@ -614,6 +754,18 @@ class TestOptimizeToffoliPairs(QiskitTestCase):
         expected.t(3)
         expected.cx(4, 2)
         self.assert_unchanged(circuit, max_gap=0)
+        self.assert_rewritten(circuit, expected, max_gap=1)
+
+    def test_gap_counts_shared_gate_once(self):
+        """Test that a CX reached along both control wires counts once."""
+        circuit = QuantumCircuit(3)
+        circuit.ccx(0, 1, 2)
+        circuit.cx(0, 1)
+        circuit.ccx(0, 1, 2)
+
+        expected = QuantumCircuit(3)
+        expected.cx(0, 1)
+        expected.cx(0, 2)
         self.assert_rewritten(circuit, expected, max_gap=1)
 
     def test_candidate_limit(self):
@@ -655,6 +807,22 @@ class TestOptimizeToffoliPairs(QiskitTestCase):
         self.assert_unchanged(circuit, max_qubits=6)
         self.assert_rewritten(circuit, expected, max_qubits=7)
 
+    def test_wide_cx_replacement(self):
+        """Test that raising the qubit limit permits a wider truth table for a CX match."""
+        width = 17
+        circuit = QuantumCircuit(width)
+        circuit.ccx(0, 1, 2)
+        circuit.cx(range(3, width), 2)
+        circuit.x(0)
+        circuit.ccx(0, 1, 2)
+
+        expected = QuantumCircuit(width)
+        expected.cx(range(3, width), 2)
+        expected.x(0)
+        expected.cx(1, 2)
+        self.assert_unchanged(circuit)
+        self.assertEqual(OptimizeToffoliPairs(max_qubits=width)(circuit), expected)
+
     def test_seventh_qubit_changes_control(self):
         """Test that a change to a control when qubit 6 is one prevents cancellation."""
         circuit = QuantumCircuit(7)
@@ -665,7 +833,44 @@ class TestOptimizeToffoliPairs(QiskitTestCase):
         circuit.ccx(0, 1, 2)
         self.assert_unchanged(circuit)
 
-    # Whole circuits.
+    @data((12, False), (13, False), (12, True), (13, True))
+    @unpack
+    def test_control_order_in_toffoli_chain(self, width, flip):
+        """Test that swapping controls in a wide gap preserves cancellation and CX matches."""
+        chain = [0, 1, *range(3, width)]
+        for controls in [(8, 10), (10, 8)]:
+            with self.subTest(controls=controls):
+                expected = QuantumCircuit(width)
+                for i in range(len(chain) - 2):
+                    expected.ccx(*chain[i : i + 3])
+                expected.ccx(width - 2, width - 1, 8)
+                expected.ccx(*controls, 2)
+                if flip:
+                    expected.x(0)
+
+                circuit = QuantumCircuit(width)
+                circuit.ccx(0, 1, 2)
+                circuit.compose(expected, inplace=True)
+                circuit.ccx(0, 1, 2)
+                if flip:
+                    expected.cx(1, 2)
+                result = OptimizeToffoliPairs(max_qubits=width, basis_gates=["ccx"])(circuit)
+                self.assertEqual(result, expected)
+
+    @data(64, 65)
+    def test_wide_commuting_gap(self, width):
+        """Test that a wide gap of commuting gates cancels exactly at the qubit limit."""
+        circuit = QuantumCircuit(width)
+        expected = QuantumCircuit(width)
+        circuit.ccx(0, 1, 2)
+        for control in range(3, width):
+            circuit.cx(control, 2)
+            expected.cx(control, 2)
+        circuit.ccx(0, 1, 2)
+
+        options = {"basis_gates": ["ccx"], "max_gap": width - 3}
+        self.assert_unchanged(circuit, max_qubits=width - 1, **options)
+        self.assertEqual(OptimizeToffoliPairs(max_qubits=width, **options)(circuit), expected)
 
     def test_random_circuits(self):
         """Test that the pass preserves the unitary of random circuits."""
