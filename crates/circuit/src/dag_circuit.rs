@@ -9220,9 +9220,11 @@ type SortKeyType<'a> = (&'a [Qubit], &'a [Clbit]);
 mod test {
     use crate::bit::{ClassicalRegister, QuantumRegister};
     use crate::dag_circuit::{BlocksMode, DAGCircuit, DAGError, Wire};
-    use crate::operations::{StandardGate, StandardInstruction};
+    use crate::operations::{
+        ControlFlow, ControlFlowInstruction, StandardGate, StandardInstruction,
+    };
     use crate::packed_instruction::{PackedInstruction, PackedOperation};
-    use crate::{Clbit, Qubit};
+    use crate::{Clbit, Qubit, VarsMode};
     use hashbrown::HashSet;
     use rustworkx_core::petgraph::prelude::*;
     use rustworkx_core::petgraph::stable_graph::DefaultIx;
@@ -9402,6 +9404,34 @@ mod test {
             .collect();
 
         assert_eq!(actual_wires, expected_wires, "unexpected DAG structure");
+        Ok(())
+    }
+
+    #[test]
+    fn test_copy_empty_like_releases_block_after_removal() -> Result<(), DAGError> {
+        let mut dag = new_dag(1, 0);
+        let box_op = PackedInstruction::from_control_flow(
+            ControlFlowInstruction {
+                control_flow: ControlFlow::Box {
+                    duration: None,
+                    annotations: vec![],
+                },
+                num_qubits: 1,
+                num_clbits: 0,
+            },
+            vec![dag.add_block(new_dag(1, 0))],
+            dag.add_qargs(&[Qubit(0)]),
+            Default::default(),
+            None,
+        );
+        dag.push_back(box_op.clone())?;
+
+        // The copy keeps the block, but only the reinserted box refers to it.
+        let mut copy = dag.copy_empty_like(VarsMode::Alike, BlocksMode::Keep);
+        let node = copy.push_back(box_op)?;
+        copy.remove_op_node(node);
+        assert_eq!(copy.num_blocks(), 0);
+        assert_eq!(dag.num_blocks(), 1);
         Ok(())
     }
 

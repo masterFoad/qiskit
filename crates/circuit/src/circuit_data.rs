@@ -1685,7 +1685,7 @@ impl CircuitData {
             qubits: other.qubits.clone(),
             clbits: other.clbits.clone(),
             blocks: if blocks_mode == BlocksMode::Keep {
-                other.blocks.clone()
+                other.blocks.clone_without_references()
             } else {
                 Default::default()
             },
@@ -3550,7 +3550,9 @@ impl PyCircuitData {
 mod test {
     use super::*;
     use crate::dag_circuit::DAGCircuit;
-    use crate::operations::{ArrayType, PauliProductMeasurement, UnitaryGate};
+    use crate::operations::{
+        ArrayType, ControlFlowInstruction, PauliProductMeasurement, UnitaryGate,
+    };
     use nalgebra::{Matrix2, Matrix4};
 
     #[test]
@@ -3624,6 +3626,31 @@ mod test {
             &DAGCircuit::from_circuit_data(&qc, false, None, None).unwrap(),
         )?;
         check(&qc, &roundtrip);
+        Ok(())
+    }
+
+    #[test]
+    fn test_reverse_counts_each_block_reference_once() -> Result<(), CircuitDataError> {
+        let mut circuit = CircuitData::with_capacity(1, 0, 1, Param::Float(0.0))?;
+        let block = circuit.add_block(CircuitData::with_capacity(1, 0, 0, Param::Float(0.0))?);
+        let box_op = ControlFlowInstruction {
+            control_flow: ControlFlow::Box {
+                duration: None,
+                annotations: vec![],
+            },
+            num_qubits: 1,
+            num_clbits: 0,
+        };
+        circuit.push_packed_operation(
+            box_op.into(),
+            Some(Parameters::Blocks(vec![block])),
+            &[Qubit(0)],
+            &[],
+        )?;
+
+        let reversed = circuit.reverse()?;
+        let (_, entry) = reversed.blocks().iter_raw().next().unwrap();
+        assert_eq!(entry.refcount(), Some(1));
         Ok(())
     }
 
